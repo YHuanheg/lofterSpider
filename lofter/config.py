@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from .errors import ConfigError
-from .utils import normalize_author_url
+from .utils import normalize_author_url, validate_chapter_selection
 
 __all__ = [
     "PROJECT_ROOT",
@@ -367,6 +367,8 @@ class AuthorImgConfig(BaseConfig):
               group="过滤"),
         Field("file_update_interval", "每多少条刷新一次进度文件", "int", default=10,
               help="越小越安全但越慢", group="输出"),
+        Field("skip_existing", "已存在的图片跳过（断点续传 / 只补新）", "bool", default=True,
+              help="重跑时跳过已下载好的同名图片；关掉会重新下载并覆盖（保存更新）", group="输出"),
     ) + BaseConfig.COMMON_FIELDS
 
     author_url: str = "https://"
@@ -375,6 +377,7 @@ class AuthorImgConfig(BaseConfig):
     target_tags: list = dc_field(default_factory=list)
     tags_filter_mode: str = "in"
     file_update_interval: int = 10
+    skip_existing: bool = True
 
     def validate(self) -> None:
         if not normalize_author_url(self.author_url):
@@ -399,6 +402,9 @@ class AuthorTxtConfig(BaseConfig):
               help="会明显变慢", group="内容"),
         Field("additional_break", "解析段之间的额外换行数", "int", default=0,
               help="1 就多一个换行，看阅读习惯", group="内容"),
+        Field("skip_existing", "已保存的文章跳过（断点续传 / 只补新）", "bool", default=True,
+              help="重跑时跳过已保存的文章，只抓新增；关掉会重新抓取并覆盖已保存的文件（保存更新，不生成副本）",
+              group="输出"),
         Field("start_time", "起始时间", "str", default="", help="yyyy-MM-dd，留空不限制",
               group="过滤"),
         Field("end_time", "结束时间", "str", default="", help="yyyy-MM-dd，留空不限制",
@@ -416,6 +422,7 @@ class AuthorTxtConfig(BaseConfig):
     tags_filter_mode: str = "in"
     get_comm: bool = False
     additional_break: int = 0
+    skip_existing: bool = True
     start_time: str = ""
     end_time: str = ""
     chapter_merge_title: list = dc_field(default_factory=list)
@@ -596,13 +603,25 @@ class CollectionConfig(AppApiConfig):
         Field("save_json", "保存原始 JSON", "bool", default=True,
               help="合集全部章节的原始数据，便于二次处理（体积较大）", group="保存内容"),
 
+        Field("chapter_select", "只下载这些章节（如 1-5,8,12-）", "str", default="",
+              help="留空 = 全部章节。按最终排序后的章节序号（与 001_ 文件名编号一致）；"
+                   "支持单章 8、区间 1-5、到末尾 12-、开头 -5，逗号/空格/顿号分隔",
+              group="过滤"),
+        Field("chapter_exclude", "排除这些章节（如 3,7-9）", "str", default="",
+              help="从要下载的章节里去掉这些序号，写法同「只下载这些章节」；留空 = 不排除",
+              group="过滤"),
+        Field("pick_chapters", "下载前显示文章名让我选择", "bool", default=True,
+              help="取回章节列表后先弹窗列出所有文章名，勾选确认后才下载正文/图片（支持搜索标题、全选/全不选/反选；普通点击=只选这篇，Ctrl+点击=加选/取消，Shift+点击=连选一段，Ctrl+Shift+点击=追加一段）；"
+                   "命令行交互可输入序号选择，--no-input 或无人值守环境自动跳过；批量合集按合集逐个弹窗",
+              group="过滤"),
         Field("title_filter", "只保存标题含这个词的章节", "str", default="",
               help="留空 = 全部保存", group="过滤"),
         Field("skip_subscription_invalid", "跳过已失效的订阅合集", "bool", default=True,
               help="只在 source=subscription 时有效；失效的仍会记进统计", group="过滤"),
 
         Field("skip_existing", "已下载的章节跳过", "bool", default=True,
-              help="断点续传：中断后重跑只补缺的章节", group="输出"),
+              help="断点续传：中断后重跑只补缺的章节（空文件/缺文件会重下）；关掉=全部重抓并覆盖已有章节（作者修改旧章节时用来保存更新）",
+              group="输出"),
         Field("merge_into_one", "另存一个合并的完整版", "bool", default=False,
               help="把全部章节拼成一个文件，每章前加「第 N 章」", group="输出"),
         Field("merge_filename", "合并版文件名（不含后缀）", "str", default="完整版",
@@ -627,6 +646,9 @@ class CollectionConfig(AppApiConfig):
     add_nav: bool = True
     save_index: bool = True
     save_json: bool = True
+    chapter_select: str = ""
+    chapter_exclude: str = ""
+    pick_chapters: bool = True
     title_filter: str = ""
     skip_subscription_invalid: bool = True
     skip_existing: bool = True
@@ -715,6 +737,8 @@ class CollectionConfig(AppApiConfig):
             raise ConfigError("每页抓多少章必须大于 0")
         if self.img_workers < 1:
             raise ConfigError("图片并发下载数必须大于等于 1")
+        validate_chapter_selection(self.chapter_select)
+        validate_chapter_selection(self.chapter_exclude)
 
     @property
     def download_images(self) -> bool:

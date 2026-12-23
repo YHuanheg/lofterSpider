@@ -47,6 +47,42 @@ WINDOW_W, WINDOW_H = 1020, 740
 GEOMETRY_RE = re.compile(r"^(\d+)x(\d+)([+-]\d+)([+-]\d+)?$")
 
 
+def apply_choice_click(checked, anchor, clicked, visible, shift=False, ctrl=False):
+    """多选列表的鼠标语义（纯函数，便于离线测试）。
+
+    * 普通点击：只选中（勾选）这一行，其它取消勾选；
+    * Ctrl+点击：切换这一行的勾选，不影响其它行；
+    * Shift+点击：从锚点行到当前行整段勾选（不按 Ctrl 时取消范围外）；
+    * Ctrl+Shift+点击：在保留已有勾选的基础上，把整段追加勾上。
+
+    ``visible`` 是当前搜索过滤后可见的行（按显示顺序）；返回新的锚点下标。
+    """
+    visible = list(visible)
+    if clicked not in visible:
+        visible = [clicked]
+    if shift and anchor is not None and anchor in visible:
+        a = visible.index(anchor)
+        b = visible.index(clicked)
+        lo, hi = (a, b) if a <= b else (b, a)
+        if not ctrl:
+            for i in range(len(checked)):
+                checked[i] = False
+        for idx in visible[lo:hi + 1]:
+            checked[idx] = True
+        return anchor
+    if shift:
+        # 锚点被搜索过滤掉/还没点过：Shift 退化成普通点击
+        ctrl = False
+    if ctrl:
+        checked[clicked] = not checked[clicked]
+        return clicked
+    for i in range(len(checked)):
+        checked[i] = False
+    checked[clicked] = True
+    return clicked
+
+
+
 def open_path(path: str) -> None:
     """用系统默认方式打开文件/目录（不存在就先建出来，避免打开报错）。"""
     if not os.path.exists(path):
@@ -465,6 +501,14 @@ class App(tk.Tk):
             _, question, default, reply = event
             self._answer(reply, messagebox.askyesno(
                 "需要确认", question, default="yes" if default else "no"))
+        elif kind == "choose":
+            _, payload, reply = event
+            try:
+                self._answer(reply, self._choose_dialog(payload))
+            except Exception:
+                import traceback
+                self.log.append(traceback.format_exc(), 40)
+                self._answer(reply, None)
         elif kind == "done":
             _, ok, message = event[0], event[1], event[2]
             result = event[3] if len(event) > 3 else None
@@ -476,6 +520,149 @@ class App(tk.Tk):
         answer = simpledialog.askstring("需要输入", question,
                                         initialvalue=str(default or ""), parent=self)
         return "" if answer is None else answer
+
+    @staticmethod
+    def _close_choose(result: dict, dialog) -> None:
+        result["value"] = None
+        dialog.destroy()
+
+    def _choose_dialog(self, payload: dict):
+        """多选弹窗：列出文章名供勾选，返回 0-based 下标列表；取消/关闭返回 None。"""
+        title = str(payload.get("title") or "选择要下载的章节")
+        question = str(payload.get("question") or "")
+        options = [str(x) for x in (payload.get("options") or [])]
+        if not options:
+            return []
+
+        checked = [True] * len(options)
+        result = {"value": None}
+        anchor_holder = {"index": None}
+        dialog = tk.Toplevel(self)
+        dialog.title(title)
+        dialog.transient(self)
+        dialog.protocol("WM_DELETE_WINDOW",
+                        lambda: self._close_choose(result, dialog))
+
+        if question:
+            ttk.Label(dialog, text=question, wraplength=800, justify="left").pack(
+                anchor="w", padx=14, pady=(12, 6))
+
+        ttk.Label(
+            dialog,
+            text="点击=只选这篇　Ctrl+点击=加选/取消这篇　Shift+点击=连选一段　Ctrl+Shift+点击=追加一段（可搜索标题）",
+            wraplength=800, justify="left").pack(anchor="w", padx=14, pady=(0, 6))
+
+        search_row = ttk.Frame(dialog)
+        search_row.pack(fill="x", padx=14, pady=(0, 6))
+        ttk.Label(search_row, text="搜索标题：").pack(side="left")
+        search_var = tk.StringVar()
+        search_entry = ttk.Entry(search_row, textvariable=search_var)
+        search_entry.pack(side="left", fill="x", expand=True, padx=(4, 0))
+
+        table = ttk.Frame(dialog)
+        table.pack(fill="both", expand=True, padx=14, pady=4)
+        tree = ttk.Treeview(table, columns=("pick", "no", "title"), show="headings",
+                            selectmode="browse", height=18)
+        tree.heading("pick", text="选")
+        tree.heading("no", text="序号")
+        tree.heading("title", text="文章名")
+        tree.column("pick", width=42, anchor="center", stretch=False)
+        tree.column("no", width=62, anchor="center", stretch=False)
+        tree.column("title", width=580, anchor="w")
+        ybar = ttk.Scrollbar(table, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=ybar.set)
+        tree.pack(side="left", fill="both", expand=True)
+        ybar.pack(side="right", fill="y")
+        count_var = tk.StringVar()
+
+        def refresh_count():
+            count_var.set("已选 {}/{} 篇".format(
+                sum(1 for value in checked if value), len(checked)))
+
+        def sync_rows():
+            for iid in tree.get_children():
+                index = int(iid)
+                tree.set(iid, "pick", "☑" if checked[index] else "☐")
+            refresh_count()
+
+        def populate(*_args):
+            keyword = search_var.get().strip().lower()
+            tree.delete(*tree.get_children())
+            for index, option in enumerate(options):
+                if keyword and keyword not in option.lower():
+                    continue
+                text = option.replace("\r", " ").replace("\n", " ")
+                tree.insert("", "end", iid=str(index),
+                            values=("☑" if checked[index] else "☐", index + 1, text))
+
+        def clicked(event):
+            row = tree.identify_row(event.y)
+            if not row:
+                return None
+            index = int(row)
+            visible = [int(i) for i in tree.get_children()]
+            shift = bool(event.state & 0x0001)
+            ctrl = bool(event.state & 0x0004)
+            anchor_holder["index"] = apply_choice_click(
+                checked, anchor_holder["index"], index, visible,
+                shift=shift, ctrl=ctrl)
+            tree.focus(row)
+            sync_rows()
+            return "break"
+
+        def toggle_focus(event=None):
+            row = tree.focus()
+            if row:
+                index = int(row)
+                visible = [int(i) for i in tree.get_children()]
+                anchor_holder["index"] = apply_choice_click(
+                    checked, anchor_holder["index"], index, visible, ctrl=True)
+                sync_rows()
+            return "break"
+
+        def apply_visible(mode: str):
+            for iid in tree.get_children():
+                index = int(iid)
+                if mode == "all":
+                    checked[index] = True
+                elif mode == "none":
+                    checked[index] = False
+                else:
+                    checked[index] = not checked[index]
+            anchor_holder["index"] = None
+            sync_rows()
+
+        tree.bind("<Button-1>", clicked)
+        tree.bind("<space>", toggle_focus)
+        search_var.trace_add("write", populate)
+
+        buttons = ttk.Frame(dialog)
+        buttons.pack(fill="x", padx=14, pady=(4, 12))
+        ttk.Button(buttons, text="全选", command=lambda: apply_visible("all")).pack(side="left", padx=3)
+        ttk.Button(buttons, text="全不选", command=lambda: apply_visible("none")).pack(side="left", padx=3)
+        ttk.Button(buttons, text="反选", command=lambda: apply_visible("invert")).pack(side="left", padx=3)
+        ttk.Label(buttons, textvariable=count_var).pack(side="left", padx=10)
+
+        def confirm_choice():
+            chosen = [i for i, value in enumerate(checked) if value]
+            if not chosen:
+                messagebox.showwarning("还没选章节",
+                                       "请至少勾选一篇文章再点「确定下载」。", parent=dialog)
+                return
+            result["value"] = chosen
+            dialog.destroy()
+
+        ttk.Button(buttons, text="取消",
+                   command=lambda: self._close_choose(result, dialog)).pack(side="right", padx=3)
+        ttk.Button(buttons, text="确定下载", command=confirm_choice).pack(side="right", padx=3)
+
+        populate()
+        refresh_count()
+        center_window(dialog, 860, 640)
+        dialog.grab_set()
+        search_entry.focus_set()
+        self.wait_window(dialog)
+        return result["value"]
 
     @staticmethod
     def _answer(reply, value) -> None:

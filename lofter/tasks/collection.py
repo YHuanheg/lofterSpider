@@ -62,15 +62,15 @@ from ..appapi import AppApi, find_collection_id, to_int
 from ..config import CollectionConfig
 from ..download import download_many, urls_of
 from ..errors import ConfigError, LofterError, NetworkError, ParseError, TaskCancelled
-from ..net import extract_blog_id, fetch_bytes, get_text
-from ..utils import (detect_img_type, literal_list, pick_best_img_url, sanitize_filename,
-                     ts_to_datetime_str)
+from ..net import extract_blog_id, extract_post_id, fetch_bytes, get_text
+from ..utils import (detect_img_type, literal_list, parse_chapter_selection,
+                     pick_best_img_url, sanitize_filename, ts_to_datetime_str)
 from .base import BaseTask, TaskContext
 
 __all__ = [
     "CollectionTask", "Target", "parse_item", "parse_photo_links", "sort_records",
     "chapter_filename", "resolve_collection_id", "resolve_targets",
-    "fill_missing_long_articles", "LONG_ARTICLE_TYPE",
+    "fill_missing_long_articles", "LONG_ARTICLE_TYPE", "select_chapter_entries",
     "md_link_target", "md_link_text", "RE_IMG_SRC",
 ]
 
@@ -296,6 +296,31 @@ def sort_records(records: list[dict], mode: str) -> list[dict]:
     return with_time + without
 
 
+def select_chapter_entries(records: list[dict], cfg: CollectionConfig,
+                           ctx: TaskContext) -> list[tuple[int, dict]]:
+    """按 ``chapter_select`` / ``chapter_exclude`` 选章节，返回 ``[(原序号, 记录)]``。
+
+    序号按排序后的最终章节顺序 1-based（和 ``001_`` 文件名编号一致），选中的章节
+    保留原序号，不重新编号——分几次下 1-30、31-60 不会出现文件重号。
+    """
+    total = len(records)
+    select_spec = str(getattr(cfg, "chapter_select", "") or "").strip()
+    exclude_spec = str(getattr(cfg, "chapter_exclude", "") or "").strip()
+    if not select_spec and not exclude_spec:
+        return list(enumerate(records, 1))
+    wanted = (parse_chapter_selection(select_spec, total) if select_spec
+              else set(range(1, total + 1)))
+    if exclude_spec:
+        removed = parse_chapter_selection(exclude_spec, total)
+        wanted -= removed
+    selected = [(no, record) for no, record in enumerate(records, 1) if no in wanted]
+    ctx.log("章节选择：保留 {} / {} 章{}".format(
+        len(selected), total,
+        "（只下载 {}；排除 {}）".format(select_spec or "全部", exclude_spec or "无")
+        if select_spec or exclude_spec else ""))
+    return selected
+
+
 def chapter_filename(index: int, title: str, suffix: str) -> str:
     """``1, "第三章"`` → ``001_第三章.txt``（补零，方便文件管理器排序）。"""
     safe = sanitize_filename(title) or "无标题"
@@ -331,12 +356,20 @@ def resolve_collection_id(ctx: TaskContext, cfg: CollectionConfig,
     except NetworkError as exc:
         ctx.warn("打开文章页失败：{}".format(exc))
 
-    try:
-        blog_id = extract_blog_id(html, what="文章所属作者") if html else ""
-    except Exception:
-        blog_id = ""
-    if blog_id:
-        post_id = re.sub(r"[?#].*$", "", url).rstrip("/").split("/")[-1]
+    blog_id = ""
+    post_id = ""
+    if html:
+        try:
+            blog_id = extract_blog_id(html, what="文章所属作者")
+        except Exception:
+            blog_id = ""
+        # App 详情接口只认数字 postId（control_frame 的 postId 参数）；
+        # 之前把 URL 末尾的 permalink 传过去，接口报 500 导致反查合集 ID 失败。
+        post_id = extract_post_id(html)
+    if blog_id and not post_id:
+        tail = re.sub(r"[?#].*$", "", url).rstrip("/").split("/")[-1]
+        post_id = tail if tail.isdigit() else ""
+    if blog_id and post_id:
         try:
             detail = api.post_detail(blog_id, post_id)
             found = find_collection_id(json.dumps(detail, ensure_ascii=False))
@@ -750,7 +783,9 @@ def _nav_lines(nav: dict, markdown: bool, record: dict, index: int, total: int) 
 
 
 def save_index(collection_dir: str, cfg: CollectionConfig, meta: dict,
-               records: list[dict], filenames: list[str]) -> str:
+               records: list[dict], filenames: list[str],
+               numbers: Optional[list[int]] = None,
+               available: Optional[set] = None) -> str:
     """生成合集目录文件：简介 + tag + 章节列表。
 
     链接目标与链接文字都做转义——标题里带空格、``#``、``()``、``[]`` 时
@@ -768,12 +803,16 @@ def save_index(collection_dir: str, cfg: CollectionConfig, meta: dict,
     if meta.get("description"):
         lines += ["", meta["description"]]
     lines += ["", "---", "", "目录："]
-    for index, (record, filename) in enumerate(zip(records, filenames), 1):
-        if markdown:
+    if numbers is None:
+        numbers = list(range(1, len(records) + 1))
+    for number, record, filename in zip(numbers, records, filenames):
+        if available is not None and number not in available:
+            lines.append("{}. {}（未下载）".format(number, record["title"]))
+        elif markdown:
             lines.append("{}. [{}]({})".format(
-                index, md_link_text(record["title"]), md_link_target(filename)))
+                number, md_link_text(record["title"]), md_link_target(filename)))
         else:
-            lines.append("{}. {}  —— {}".format(index, record["title"], filename))
+            lines.append("{}. {}  —— {}".format(number, record["title"], filename))
     with open(path, "w", encoding="utf-8") as fp:
         fp.write("\n".join(lines) + "\n")
     return path
@@ -792,7 +831,8 @@ def merged_filename(collection_name: str, cfg: CollectionConfig) -> str:
 
 def build_merged_text(cfg: CollectionConfig, meta: dict, records: list[dict],
                       filenames: list[str], chapter_texts: dict,
-                      collection_dir: str) -> str:
+                      collection_dir: str,
+                      numbers: Optional[list[int]] = None) -> str:
     """把全部章节拼成一份正文（**单个文件模式与「另存完整版」共用同一套规则**）。
 
     组织顺序：合集头信息 → 内联目录 → 各章正文。
@@ -812,38 +852,57 @@ def build_merged_text(cfg: CollectionConfig, meta: dict, records: list[dict],
     if meta.get("description"):
         lines += ["", meta["description"]]
     lines += ["", "---", "", "目录："]
-    for index, record in enumerate(records, 1):
-        lines.append("{}. {}".format(index, record["title"]))
+    if numbers is None:
+        numbers = list(range(1, len(records) + 1))
+    for number, record in zip(numbers, records):
+        lines.append("{}. {}".format(number, record["title"]))
     lines += ["", "---", ""]
 
-    for index, record in enumerate(records, 1):
-        text = chapter_texts.get(index)
+    for position, (number, record) in enumerate(zip(numbers, records)):
+        text = chapter_texts.get(number)
         if not text:
-            path = os.path.join(collection_dir, filenames[index - 1]) if filenames else ""
+            path = os.path.join(collection_dir, filenames[position]) if position < len(filenames) else ""
             if path and os.path.exists(path):
                 with open(path, "r", encoding="utf-8") as fp:
                     text = fp.read()
         if not text:
-            text = "第 {} 章 {}\n\n（本章未下载）\n".format(index, record["title"])
+            text = "第 {} 章 {}\n\n（本章未下载）\n".format(number, record["title"])
         lines.append(text.rstrip())
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 
 def save_merged(collection_dir: str, cfg: CollectionConfig, meta: dict, records: list[dict],
-                filenames: list[str], chapter_texts: dict) -> str:
+                filenames: list[str], chapter_texts: dict,
+                numbers: Optional[list[int]] = None) -> str:
     """渲染并写出合并文件，返回实际路径。"""
     collection_name = sanitize_filename(meta.get("name") or "未命名合集")
     path = os.path.join(collection_dir, merged_filename(collection_name, cfg))
-    text = build_merged_text(cfg, meta, records, filenames, chapter_texts, collection_dir)
+    text = build_merged_text(cfg, meta, records, filenames, chapter_texts, collection_dir,
+                             numbers=numbers)
     with open(path, "w", encoding="utf-8") as fp:
         fp.write(text)
     return path
 
 
+def _file_ready(path: str) -> bool:
+    """存在且非空才算已保存——中断留下的 0 字节文件要重下，不能当成断点。"""
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) > 0
+    except OSError:
+        return False
+
+
+def _write_text_atomic(path: str, content: str) -> None:
+    """先写 .part 再原子替换，中断不会留下半截章节文件。"""
+    tmp = path + ".part"
+    with open(tmp, "w", encoding="utf-8") as fp:
+        fp.write(content)
+    os.replace(tmp, path)
+
 def save_collection(ctx: TaskContext, cfg: CollectionConfig, meta: dict, records: list[dict], *,
                     base_dir: str, batch: bool) -> str:
-    """把一个合集的全部章节落到磁盘，返回合集目录。
+    """把一个合集的章节落到磁盘，返回合集目录。
 
     三种保存方式（``save_layout`` × ``merge_into_one``）：
 
@@ -858,8 +917,13 @@ def save_collection(ctx: TaskContext, cfg: CollectionConfig, meta: dict, records
     两种章节形态的区别：逐章文件里是「独立文件」形态（``1. 标题``，带跨文件的
     上一篇/下一篇导航）；合并文件里是「书的一章」形态（``第 N 章 标题``，
     不带跨文件导航——那些链接在单文件里指向不存在的文件）。
+
+    选择性下载（``chapter_select`` / ``chapter_exclude``）：按最终排序后的 1-based
+    章节序号筛选；选中的章节**保留原序号**（第 5 章仍是 ``005_…``、合并里仍是
+    「第 5 章」），分成几次下 1-30、31-60 不会重号。导航/目录/合并/EPUB 都以选中
+    章节为准；原始 JSON 仍保存合集全部章节数据。
     """
-    records = sort_records(records, cfg.sort_mode)
+    all_records = sort_records(records, cfg.sort_mode)
     if cfg.sort_mode != "api":
         ctx.log("已按发布时间重排章节顺序（{}）".format(cfg.chapter_order))
 
@@ -872,12 +936,43 @@ def save_collection(ctx: TaskContext, cfg: CollectionConfig, meta: dict, records
     image_dir = os.path.join(collection_dir, "images")
     os.makedirs(collection_dir, exist_ok=True)
     ctx.log("输出目录：{}".format(collection_dir))
-    ctx.count("章节总数", len(records))
+    ctx.count("章节总数", len(all_records))
+
+    selection_active = bool(str(getattr(cfg, "chapter_select", "") or "").strip()
+                            or str(getattr(cfg, "chapter_exclude", "") or "").strip())
+    selected = select_chapter_entries(all_records, cfg, ctx)
+    if not selected:
+        ctx.warn("按章节选择/排除后没有剩余章节，本次不保存正文（检查「只下载这些章节 / 排除这些章节」）")
+        ctx.count("选择无章节")
+        return collection_dir
+    if getattr(cfg, "pick_chapters", False) and ctx.interactive and selected:
+        options = [record["title"] for _, record in selected]
+        ctx.log("已读取 {} 章，等待在列表里勾选要下载的文章…".format(len(options)))
+        picked = ctx.choose(
+            title="选择要下载的章节 — {}".format(meta.get("name") or "合集"),
+            options=options,
+            question="共 {} 章。点击=只选这篇，Ctrl+点击=加选/取消，Shift+点击=连选一段；点「确定下载」后只下载勾选的文章（可搜索标题）：".format(
+                len(options)))
+        if picked is None:
+            raise TaskCancelled("用户取消选择章节")
+        picked_set = set(picked)
+        selected = [entry for i, entry in enumerate(selected) if i in picked_set]
+        if not selected:
+            ctx.warn("没有勾选任何章节，本次不下载任何文章")
+            ctx.count("选择无章节")
+            return collection_dir
+        if len(selected) != len(all_records):
+            selection_active = True
+        ctx.log("手动选择：保留 {} / {} 章".format(len(selected), len(options)))
+    numbers = [no for no, _ in selected]
+    sel_records = [record for _, record in selected]
+    ctx.set_stat("选中章节", len(selected))
 
     suffix = cfg.file_suffix
-    filenames = [chapter_filename(i, r["title"], suffix)
-                 for i, r in enumerate(records, 1)]
+    filenames = [chapter_filename(no, record["title"], suffix)
+                 for no, record in selected]
     index_filename = "{} 目录{}".format(collection_name, ".md" if cfg.save_format == "md" else ".txt")
+    total_chapters = len(all_records)
 
     single_file = cfg.single_file
     merged_path = os.path.join(collection_dir, merged_filename(collection_name, cfg))
@@ -887,12 +982,17 @@ def save_collection(ctx: TaskContext, cfg: CollectionConfig, meta: dict, records
             ctx.log("单个文件模式下「另存一个合并的完整版」自动生效，无需勾选")
         # 单个文件模式的断点粒度是「整本」：没有章节文件可对照，
         # 逐章判断存在性没有意义，只看这一个文件在不在。
-        if cfg.skip_existing and os.path.exists(merged_path):
+        # 但只要启用了章节选择就每次都按所选章节重建——否则换一批章节也会被旧文件跳过。
+        if cfg.skip_existing and not selection_active and _file_ready(merged_path):
             ctx.log("整本已存在，跳过：{}".format(os.path.basename(merged_path)))
             ctx.count("整本跳过")
             return collection_dir
     else:
-        ctx.log("保存方式：按章节分文件（共 {} 章）".format(len(records)))
+        if selection_active:
+            ctx.log("保存方式：按章节分文件（共 {} 章，选中 {} 章）".format(
+                len(all_records), len(selected)))
+        else:
+            ctx.log("保存方式：按章节分文件（共 {} 章）".format(len(all_records)))
 
     keyword = str(cfg.title_filter).strip()
     # 导出 EPUB、或单个文件模式，都需要完整正文 → 逐章的「已下载跳过」不适用
@@ -903,7 +1003,7 @@ def save_collection(ctx: TaskContext, cfg: CollectionConfig, meta: dict, records
     epub_chapters: list[dict] = []
     epub_images: list[tuple] = []
     chapter_texts: dict = {}
-    for index, (record, filename) in enumerate(zip(records, filenames), 1):
+    for position, ((number, record), filename) in enumerate(zip(selected, filenames), 1):
         ctx.check_cancel()
         if keyword and keyword.lower() not in record["title"].lower():
             ctx.debug("跳过（标题不含「{}」）：{}".format(keyword, record["title"]))
@@ -911,38 +1011,39 @@ def save_collection(ctx: TaskContext, cfg: CollectionConfig, meta: dict, records
             continue
 
         path = os.path.join(collection_dir, filename)
-        if chapter_level_skip and os.path.exists(path):
+        if chapter_level_skip and _file_ready(path):
             ctx.debug("已存在，跳过：{}".format(filename))
             ctx.count("已存在跳过")
             continue
 
-        # 只有按章出文件时才需要「上一篇/下一篇」的跨文件导航
+        # 只有按章出文件时才需要「上一篇/下一篇」的跨文件导航（只在选中的章节之间跳）
         nav = None
         if cfg.write_chapter_files:
             nav = {
-                "prev": (filenames[index - 2], records[index - 2]["title"]) if index >= 2 else None,
-                "next": (filenames[index], records[index]["title"]) if index < len(records) else None,
+                "prev": (filenames[position - 2], sel_records[position - 2]["title"])
+                        if position >= 2 else None,
+                "next": (filenames[position], sel_records[position]["title"])
+                        if position < len(sel_records) else None,
                 "index": index_filename if cfg.save_index else None,
             }
         try:
             standalone, merged_text, html_for_epub, absolute = compose_chapter(
-                ctx, cfg, record, index, len(records), meta, image_dir, nav)
+                ctx, cfg, record, number, total_chapters, meta, image_dir, nav)
         except (NetworkError, ParseError) as exc:
-            ctx.warn("第 {} 章处理失败，跳过：{}".format(index, exc))
+            ctx.warn("第 {} 章处理失败，跳过：{}".format(number, exc))
             ctx.count("失败章节")
             continue
 
         if cfg.write_chapter_files:
-            with open(path, "w", encoding="utf-8") as fp:
-                fp.write(standalone)
+            _write_text_atomic(path, standalone)
             ctx.log("已保存 {} （{} 字）".format(filename, len(standalone)))
         # 合并形态优先：有就用它，合并文件里才能保持「书的一章」那种格式
-        chapter_texts[index] = merged_text if merged_text is not None else standalone
+        chapter_texts[number] = merged_text if merged_text is not None else standalone
         ctx.count("已保存章节")
         if not cfg.write_chapter_files:
             ctx.log("已拼入单文件：第 {} 章 {}（{} 字）".format(
-                index, record["title"], len(chapter_texts[index])))
-        ctx.progress(index, len(records), "处理章节")
+                number, record["title"], len(chapter_texts[number])))
+        ctx.progress(position, len(sel_records), "处理章节")
 
         if cfg.export_epub:
             epub_chapters.append({"title": record["title"], "html": html_for_epub})
@@ -953,7 +1054,7 @@ def save_collection(ctx: TaskContext, cfg: CollectionConfig, meta: dict, records
         # 全部章节都被「已存在」跳过时**不算失败**：只要磁盘上还有章节文件，
         # 合并版照样能拼出来（build_merged_text 会回退去读磁盘）。
         on_disk = [name for name in filenames
-                   if os.path.exists(os.path.join(collection_dir, name))]
+                   if _file_ready(os.path.join(collection_dir, name))]
         if not on_disk:
             ctx.warn("没有可保存的章节（全被标题过滤，或全部处理失败），本次不产出文件")
             ctx.count("空合集")
@@ -963,9 +1064,27 @@ def save_collection(ctx: TaskContext, cfg: CollectionConfig, meta: dict, records
 
     # ---- 合并 / 单文件
     if cfg.write_merged_file:
-        path = save_merged(collection_dir, cfg, meta, records, filenames, chapter_texts)
-        ctx.log("{}已生成：{}".format(
-            "单个文件" if single_file else "完整版", os.path.basename(path)))
+        if selection_active and not single_file:
+            # 多文件 + 章节选择：「完整版」汇总磁盘上已有的章节（本次选中的 + 之前下过的），
+            # 分几次下不同区间后每次都会拼进已存在的全部章节，未下载的不会出现占位。
+            merged_numbers = []
+            merged_files = []
+            merged_records = []
+            for no, record in enumerate(all_records, 1):
+                name = chapter_filename(no, record["title"], suffix)
+                if _file_ready(os.path.join(collection_dir, name)):
+                    merged_numbers.append(no)
+                    merged_files.append(name)
+                    merged_records.append(record)
+            path = save_merged(collection_dir, cfg, meta, merged_records, merged_files,
+                               chapter_texts, numbers=merged_numbers)
+            ctx.log("完整版已生成：{}（汇总磁盘上已有的 {} 章）".format(
+                os.path.basename(path), len(merged_numbers)))
+        else:
+            path = save_merged(collection_dir, cfg, meta, sel_records, filenames,
+                               chapter_texts, numbers=numbers)
+            ctx.log("{}已生成：{}".format(
+                "单个文件" if single_file else "完整版", os.path.basename(path)))
 
     # ---- 附加产物。单个文件模式下这些会破坏「只出一个文件」的语义，故跳过
     if single_file:
@@ -973,12 +1092,24 @@ def save_collection(ctx: TaskContext, cfg: CollectionConfig, meta: dict, records
             ctx.log("单个文件模式：目录已内联进正文，本次跳过「合集目录文件」与「原始 JSON」")
     else:
         if cfg.save_index:
-            path = save_index(collection_dir, cfg, meta, records, filenames)
+            if selection_active:
+                # 选择性下载时目录列全部章节：已存在的给链接，未下载的标注（未下载），
+                # 这样分几次选不同区间下载，目录仍能汇总出完整章节表。
+                all_filenames = [chapter_filename(no, record["title"], suffix)
+                                 for no, record in enumerate(all_records, 1)]
+                available = {no for no in range(1, len(all_records) + 1)
+                             if _file_ready(os.path.join(collection_dir, all_filenames[no - 1]))}
+                path = save_index(collection_dir, cfg, meta, all_records, all_filenames,
+                                  numbers=list(range(1, len(all_records) + 1)),
+                                  available=available)
+            else:
+                path = save_index(collection_dir, cfg, meta, sel_records, filenames,
+                                  numbers=numbers)
             ctx.log("目录已生成：{}".format(os.path.basename(path)))
         if cfg.save_json:
             path = os.path.join(collection_dir, "{}.json".format(collection_name))
             with open(path, "w", encoding="utf-8") as fp:
-                json.dump(records, fp, ensure_ascii=False, indent=2)
+                json.dump(all_records, fp, ensure_ascii=False, indent=2)
             ctx.log("原始数据已保存：{}".format(os.path.basename(path)))
     if cfg.export_epub:
         _export_epub(ctx, cfg, meta, collection_dir, collection_name,

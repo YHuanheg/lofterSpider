@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -161,43 +162,131 @@ def _blogname(sid: str, comm_info: str, all_comm_str: str) -> str:
 
 
 # ------------------------------------------------------------------ 保存
+STATE_FILE = "_author_txt_state.json"
+
+
+def _state_path(article_path: str) -> str:
+    return os.path.join(article_path, STATE_FILE)
+
+
+def _load_state(article_path: str) -> dict:
+    """读增量/断点状态（原文链接 → 已保存文件）；不存在或损坏时当空状态。"""
+    try:
+        with open(_state_path(article_path), "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+    except (OSError, ValueError):
+        data = {}
+    posts = data.get("posts") if isinstance(data, dict) else {}
+    return {"version": 1, "posts": posts if isinstance(posts, dict) else {}}
+
+
+def _save_state(article_path: str, state: dict) -> None:
+    path = _state_path(article_path)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fp:
+        json.dump(state, fp, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def _candidate_filename(title: str, author_name: str, blog_type: str) -> str:
+    from ..utils import sanitize_filename
+
+    if blog_type == "article":
+        raw = "{} by {}.txt".format(title, author_name)
+    else:
+        raw = "{}.txt".format(title)
+    return sanitize_filename(raw, fullwidth_comma=True)
+
+
+def _file_ready(path: str) -> bool:
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) > 0
+    except OSError:
+        return False
+
+
+def _write_article_atomic(article_path: str, file_name: str, article: str) -> None:
+    """先写 .part 再原子替换，避免中断留下半截 .txt 被当成已保存。"""
+    path = os.path.join(article_path, file_name)
+    tmp = path + ".part"
+    with open(tmp, "w", encoding="utf-8") as fp:
+        fp.write(article)
+    os.replace(tmp, path)
+
+
 def save_file(ctx: TaskContext, cfg: AuthorTxtConfig, blog_infos: list[dict],
               author_name: str, author_ip: str, article_path: str) -> list[str]:
-    """逐篇保存文章/文本，返回保存下来的文件名（按归档顺序）。"""
+    """逐篇保存文章/文本，返回全部对应文件名（按归档顺序）。
+
+    增量与断点（``_author_txt_state.json`` 记录原文链接 → 本地文件）：
+
+    * ``skip_existing=True``：记录里有且文件非空就跳过，连正文页都不请求（只补新文章）；
+    * ``skip_existing=False``：重抓并覆盖同一个文件（保存更新，不再产生「(2)」副本）；
+    * 正文先写 ``.part`` 再原子替换，状态每篇更新一次；中断后重跑不会丢进度或留下半截文件；
+    * 兼容旧输出：没有状态文件时，按原命名规则算出的同名文件已存在且非空也会被认作已保存并补记状态。
+    """
     if not blog_infos:
         return []
     author_name = repair_surrogates(author_name)
-
-    # 用第一篇匹配模板，之后全部复用
-    try:
-        first_html = get_text(ctx.session(), blog_infos[0]["url"],
-                              cookies=ctx.account.cookie_dict(), referer=blog_infos[0]["url"])
-        template_id = templates.matcher(etree.HTML(first_html))
-    except NetworkError as exc:
-        ctx.warn("读取首篇博客失败：{}".format(exc))
-        template_id = templates.TEMPLATE_GENERIC
-
-    ctx.log("文字匹配模板为模板 {}".format(template_id))
-    if template_id == templates.TEMPLATE_GENERIC:
-        ctx.warn("模板 0 是通用兜底模板，正文之外可能掺入别的内容，也可能有内容缺失。")
-        # 原脚本在这里强制 input("ok")；无人值守时只告警不阻塞
-        if not ctx.confirm_if_interactive("使用通用模板继续保存？", default=True):
-            ctx.log("已退出（未保存）")
-            return []
-
+    state = _load_state(article_path)
+    posts = state["posts"]
+    used_files = {str(entry.get("file")) for entry in posts.values()
+                  if isinstance(entry, dict) and entry.get("file")}
+    template_id = None
+    template_cancelled = False
     all_file_name: list[str] = []
     total = len(blog_infos)
     join_word = "\n" * max(0, int(cfg.additional_break))
+    state_dirty = False
+
+    def ensure_template(parse) -> bool:
+        """第一次真要保存时才匹配正文模板（全部跳过时一个请求都不发）。"""
+        nonlocal template_id, template_cancelled
+        if template_id is not None:
+            return not template_cancelled
+        template_id = templates.matcher(parse)
+        ctx.log("文字匹配模板为模板 {}".format(template_id))
+        if template_id == templates.TEMPLATE_GENERIC:
+            ctx.warn("模板 0 是通用兜底模板，正文之外可能掺入别的内容，也可能有内容缺失。")
+            # 原脚本在这里强制 input("ok")；无人值守时只告警不阻塞
+            if not ctx.confirm_if_interactive("使用通用模板继续保存？", default=True):
+                ctx.log("已退出（未保存）")
+                template_cancelled = True
+                return False
+        return True
 
     for index, blog in enumerate(blog_infos, 1):
         ctx.check_cancel()
-        title = blog["title"]
-        print_title = blog["print_title"]
+        title = repair_surrogates(blog["title"])
+        print_title = repair_surrogates(blog["print_title"])
         public_time = blog["time"]
         url = blog["url"]
         blog_type = blog["blog_type"]
-        ctx.log("准备保存：{}，原文链接：{}".format(print_title, url))
 
+        entry = posts.get(url)
+        existing_file = str(entry.get("file") or "") if isinstance(entry, dict) else ""
+
+        if cfg.skip_existing:
+            saved_file = ""
+            if existing_file and _file_ready(os.path.join(article_path, existing_file)):
+                saved_file = existing_file
+            elif not existing_file:
+                candidate = _candidate_filename(title, author_name, blog_type)
+                if candidate not in used_files and _file_ready(os.path.join(article_path, candidate)):
+                    saved_file = candidate
+                    posts[url] = {"file": candidate, "title": title, "time": public_time,
+                                  "saved_at": int(time.time()),
+                                  "size": os.path.getsize(os.path.join(article_path, candidate))}
+                    used_files.add(candidate)
+                    state_dirty = True
+            if saved_file:
+                ctx.log("已保存过，跳过：{}".format(saved_file))
+                ctx.count("已存在跳过")
+                all_file_name.append(saved_file)
+                ctx.progress(index, total, "跳过已保存")
+                continue
+
+        ctx.log("准备保存：{}，原文链接：{}".format(print_title, url))
         if blog_type == "article":
             head = "{} by {}[{}]\n发表时间：{}\n原文链接： {}".format(
                 title, author_name, author_ip, public_time, url)
@@ -217,6 +306,8 @@ def save_file(ctx: TaskContext, cfg: AuthorTxtConfig, blog_infos: list[dict],
             continue
 
         parse = etree.HTML(content)
+        if not ensure_template(parse):
+            break
         article_content = templates.get_content(parse, template_id, title, blog_type, join_word)
 
         comments = fetch_comments(ctx, parse) if cfg.get_comm else []
@@ -234,24 +325,38 @@ def save_file(ctx: TaskContext, cfg: AuthorTxtConfig, blog_infos: list[dict],
         # UnicodeEncodeError: surrogates not allowed；合并成正常字符后再落盘。
         article = repair_surrogates(article)
 
-        title = repair_surrogates(title)
-        if blog_type == "article":
-            file_name = "{} by {}.txt".format(title, author_name)
+        if existing_file:
+            file_name = existing_file
         else:
-            file_name = "{}.txt".format(title)
-        from ..utils import sanitize_filename
+            file_name = _candidate_filename(title, author_name, blog_type)
+            if cfg.skip_existing:
+                file_name = dedup_filename(file_name, article, article_path, "txt")
+            else:
+                # 更新已有文件：旧版本没有状态文件时也认原命名文件并原地覆盖
+                legacy_path = os.path.join(article_path, file_name)
+                if file_name in used_files or not os.path.exists(legacy_path):
+                    file_name = dedup_filename(file_name, article, article_path, "txt")
 
-        file_name = sanitize_filename(file_name, fullwidth_comma=True)
-        file_name = dedup_filename(file_name, article, article_path, "txt")
-
-        with open(os.path.join(article_path, file_name), "w", encoding="utf-8") as fp:
-            fp.write(article)
-        ctx.log("{} 保存完毕".format(file_name))
+        _write_article_atomic(article_path, file_name, article)
+        used_files.add(file_name)
+        is_update = isinstance(entry, dict) and bool(existing_file)
+        posts[url] = {"file": file_name, "title": title, "time": public_time,
+                      "saved_at": int(time.time()), "size": os.path.getsize(
+                          os.path.join(article_path, file_name))}
+        _save_state(article_path, state)
+        state_dirty = False
+        ctx.log("{} {}（{} 字）".format("已更新" if is_update else "保存完毕",
+                                      file_name, len(article)))
+        ctx.count("已更新文章" if is_update else "已保存文章")
         all_file_name.append(file_name)
         ctx.progress(index, total, "保存文章/文本")
 
         time.sleep(0.5)
 
+    if state_dirty:
+        _save_state(article_path, state)
+    if template_cancelled:
+        return []
     return all_file_name
 
 

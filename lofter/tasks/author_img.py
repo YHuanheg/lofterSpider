@@ -51,6 +51,13 @@ def _first_line_or_empty(path: str) -> str:
     return line
 
 
+def _file_ready(path: str) -> bool:
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) > 0
+    except OSError:
+        return False
+
+
 def _state_paths(file_path: str) -> dict:
     base = os.path.join(file_path, SUBDIR)
     return {name: os.path.join(base, name)
@@ -131,6 +138,7 @@ def parse_blogs_info(ctx: TaskContext, cfg: AuthorImgConfig, blogs_info: list[di
     imgs_info = read_json(paths[IMGS_FILE], []) or []
     parsed_num = len(parsed_blogs_info)
     interval = max(1, cfg.file_update_interval)
+    failed_blogs = []
 
     def flush() -> None:
         write_json(paths[BLOGS_FILE], blogs_info, indent=0)
@@ -148,8 +156,8 @@ def parse_blogs_info(ctx: TaskContext, cfg: AuthorImgConfig, blogs_info: list[di
             content = get_text(ctx.session(), blog_url,
                                cookies=ctx.account.cookie_dict(), referer=blog_url)
         except NetworkError as exc:
-            ctx.warn("打开博客失败，跳过：{}".format(exc))
-            parsed_blogs_info.append(blogs_info.pop(0))
+            ctx.warn("打开博客失败，留待下次重试：{}".format(exc))
+            failed_blogs.append(blogs_info.pop(0))
             continue
 
         blog_tags = re.findall(r'"http[s]{0,1}://.*?.lofter.com/tag/(.*?)"', content)
@@ -208,33 +216,51 @@ def parse_blogs_info(ctx: TaskContext, cfg: AuthorImgConfig, blogs_info: list[di
             flush()
             polite_sleep(0, 1, ctx.reporter)
 
-    _write_text(paths[BLOGS_FILE], FINISHED)
+    if failed_blogs:
+        blogs_info.extend(failed_blogs)
+        flush()
+        ctx.warn("有 {} 篇博客解析失败，已保留在进度文件，重跑时会重试".format(len(failed_blogs)))
+    else:
+        _write_text(paths[BLOGS_FILE], FINISHED)
 
 
 # --------------------------------------------------------- 阶段B：下载图片
 def download_img(ctx: TaskContext, imgs_info: list[dict], imgs_info_saved: list[dict],
                  author_name: str, author_ip: str, author_url: str, file_path: str,
-                 paths: dict, interval: int) -> None:
+                 paths: dict, interval: int, skip_existing: bool = True) -> None:
     author_dir = os.path.join(file_path, "img",
                               "{}[{}]".format(sanitize_filename(author_name), author_ip))
     os.makedirs(author_dir, exist_ok=True)
     save_num = len(imgs_info_saved)
     total = save_num + len(imgs_info)
     interval = max(1, interval)
+    failed_imgs = []
 
     for img_index in range(len(imgs_info)):
         ctx.check_cancel()
         img = imgs_info[0]
         pic_name = sanitize_filename(img["pic_name"])
+        out_path = os.path.join(author_dir, pic_name)
+        if skip_existing and _file_ready(out_path):
+            ctx.debug("图片已存在，跳过：{}".format(pic_name))
+            save_num += 1
+            imgs_info_saved.append(imgs_info.pop(0))
+            ctx.count("图片已存在跳过")
+            ctx.progress(save_num, total, "跳过已有图片")
+            if img_index % interval == 0 or not imgs_info:
+                write_json(paths[IMGS_FILE], imgs_info, indent=0)
+                write_json(paths[SAVED_FILE], imgs_info_saved, indent=0)
+            continue
         ctx.log("获取图片 {} （{}/{}）".format(img["img_url"], save_num + 1, total))
         try:
             content = fetch_bytes(None, img["img_url"], referer=author_url)
         except NetworkError as exc:
-            ctx.warn("图片下载失败，跳过：{}".format(exc))
-            imgs_info.pop(0)
+            ctx.warn("图片下载失败，留待下次重试：{}".format(exc))
+            failed_imgs.append(imgs_info.pop(0))
             continue
-        with open(os.path.join(author_dir, pic_name), "wb") as fp:
+        with open(out_path + ".part", "wb") as fp:
             fp.write(content)
+        os.replace(out_path + ".part", out_path)
 
         save_num += 1
         imgs_info_saved.append(imgs_info.pop(0))
@@ -245,7 +271,13 @@ def download_img(ctx: TaskContext, imgs_info: list[dict], imgs_info_saved: list[
             write_json(paths[SAVED_FILE], imgs_info_saved, indent=0)
             polite_sleep(1, 1, ctx.reporter)
 
-    _write_text(paths[IMGS_FILE], FINISHED)
+    if failed_imgs:
+        imgs_info.extend(failed_imgs)
+        write_json(paths[IMGS_FILE], imgs_info, indent=0)
+        write_json(paths[SAVED_FILE], imgs_info_saved, indent=0)
+        ctx.warn("有 {} 张图片下载失败，已保留在进度文件，重跑时会重试".format(len(failed_imgs)))
+    else:
+        _write_text(paths[IMGS_FILE], FINISHED)
 
 
 class AuthorImgTask(BaseTask):
@@ -309,7 +341,8 @@ class AuthorImgTask(BaseTask):
             imgs_info_saved = read_json(paths[SAVED_FILE], []) or []
             if imgs_info:
                 download_img(ctx, imgs_info, imgs_info_saved, author_name, author_ip,
-                             author_url, file_path, paths, cfg.file_update_interval)
+                             author_url, file_path, paths, cfg.file_update_interval,
+                             cfg.skip_existing)
                 ctx.log("所有图片保存完毕")
             else:
                 ctx.log("没有需要下载的图片")

@@ -136,6 +136,10 @@ class TaskContext:
     def confirm(self, question: str, default: bool = False) -> bool:
         return self.reporter.confirm(question, default)
 
+    def choose(self, title: str, options: list, question: str = "") -> Optional[list]:
+        """多选弹窗/列表；返回 0-based 下标列表，取消返回 None。"""
+        return self.reporter.choose(title, options, question)
+
     def confirm_if_interactive(self, question: str, default: bool = False) -> bool:
         """可交互时提问；无人值守时直接返回 ``default``，不阻塞。"""
         if not self.interactive:

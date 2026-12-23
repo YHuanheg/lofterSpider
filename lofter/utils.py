@@ -14,13 +14,15 @@ from __future__ import annotations
 import os
 import re
 import time
-from typing import Iterable, Sequence
+from typing import Iterable, Optional, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
 __all__ = [
     "sanitize_filename",
     "sanitize_path_part",
     "normalize_author_url",
+    "validate_chapter_selection",
+    "parse_chapter_selection",
     "dedup_filename",
     "parse_date_to_ts",
     "ts_ms_to_date",
@@ -86,6 +88,71 @@ def normalize_author_url(url: str) -> str:
     if scheme not in ("http", "https") or not parts.netloc:
         return ""
     return urlunsplit((scheme, parts.netloc.lower(), "/", "", ""))
+
+
+_CHAPTER_SPLIT_RE = re.compile(r"[,，、;；\s]+")
+
+
+def _parse_chapter_ranges(spec: str) -> list[tuple[int, Optional[int]]]:
+    """把 ``1-5,8,12-`` / ``3,7-9`` 解析成 ``(起, 止)`` 区间（``止=None`` 表示到末尾）。"""
+    from .errors import ConfigError
+
+    text = str(spec or "").strip()
+    if not text:
+        return []
+    ranges: list[tuple[int, Optional[int]]] = []
+    for token in _CHAPTER_SPLIT_RE.split(text):
+        token = token.strip()
+        if not token:
+            continue
+        norm = (token.replace("–", "-").replace("—", "-")
+                .replace("~", "-").replace("～", "-"))
+        if re.fullmatch(r"\d+", norm):
+            number = int(norm)
+            if number < 1:
+                raise ConfigError("章节序号必须从 1 开始：{!r}".format(token))
+            ranges.append((number, number))
+            continue
+        match = re.fullmatch(r"(\d*)-(\d*)", norm)
+        if not match or (not match.group(1) and not match.group(2)):
+            raise ConfigError(
+                "章节选择格式不对：{!r}（示例：1-5,8,12-；可用逗号/空格/顿号分隔）".format(token))
+        left, right = match.group(1), match.group(2)
+        if not left:  # -5 表示第 1 到第 5 章
+            start, end = 1, int(right)
+        elif not right:  # 12- 表示第 12 章到末尾
+            start, end = int(left), None
+        else:
+            start, end = int(left), int(right)
+        if start < 1:
+            raise ConfigError("章节序号必须从 1 开始：{!r}".format(token))
+        if end is not None and end < start:
+            raise ConfigError("章节区间起点不能大于终点：{!r}".format(token))
+        ranges.append((start, end))
+    return ranges
+
+
+def validate_chapter_selection(spec: str) -> None:
+    """只检查格式（不看合集总章数），配置校验时用；格式不对抛 ``ConfigError``。"""
+    _parse_chapter_ranges(spec)
+
+
+def parse_chapter_selection(spec: str, total: int) -> set[int]:
+    """解析章节选择表达式，返回 1-based 的章节序号集合。
+
+    支持单章 ``8``、闭区间 ``1-5``、到末尾 ``12-``、开头 ``-5``，分隔符可用
+    逗号 / 中文逗号 / 顿号 / 分号 / 空白；超出 ``total`` 的部分自动忽略。
+    """
+    total = max(0, int(total))
+    chosen: set[int] = set()
+    if total <= 0:
+        return chosen
+    for start, end in _parse_chapter_ranges(spec):
+        if start > total:
+            continue
+        stop = total if end is None else min(end, total)
+        chosen.update(range(start, stop + 1))
+    return chosen
 
 
 # --------------------------------------------------------------------- 文件名

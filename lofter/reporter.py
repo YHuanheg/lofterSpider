@@ -18,7 +18,8 @@ import sys
 import threading
 from typing import Any, Callable, Optional
 
-from .errors import NeedUserInput, TaskCancelled
+from .errors import ConfigError, NeedUserInput, TaskCancelled
+from .utils import parse_chapter_selection
 
 __all__ = ["Reporter", "CliReporter", "NullReporter", "LEVEL_NAMES"]
 
@@ -74,6 +75,13 @@ class Reporter:
         """是/否确认。"""
         raise NeedUserInput(question)
 
+    def choose(self, title: str, options: list, question: str = "") -> Optional[list]:
+        """从列表里多选（例如显示文章名选要下载的章节）。
+
+        返回所选选项的 0-based 下标列表；用户取消返回 ``None``。
+        """
+        raise NeedUserInput(question or title)
+
     # ------------------------------------------------------------------ 取消
     @property
     def cancelled(self) -> bool:
@@ -126,6 +134,32 @@ class CliReporter(Reporter):
             return default
         return answer in ("y", "yes", "ok", "是")
 
+    def choose(self, title: str, options: list, question: str = "") -> Optional[list]:
+        if not options:
+            return []
+        self._emit(20, str(title))
+        if question:
+            self._emit(20, str(question))
+        for index, option in enumerate(options, 1):
+            self._emit(20, "{:>4}. {}".format(index, option))
+        while True:
+            answer = self.ask(
+                "请输入要下载的序号（如 1-5,8,12-；直接回车=全部；q=取消）：", "")
+            low = answer.strip().lower()
+            if low in ("q", "quit", "cancel", "取消"):
+                return None
+            if low in ("", "all", "全部", "*"):
+                return list(range(len(options)))
+            try:
+                chosen = parse_chapter_selection(answer, len(options))
+            except ConfigError as exc:
+                self._emit(30, str(exc))
+                continue
+            if not chosen:
+                self._emit(30, "没有匹配到任何章节，请重新输入（或输入 q 取消）")
+                continue
+            return [i - 1 for i in sorted(chosen)]
+
 
 class NullReporter(Reporter):
     """测试用：丢弃一切输出，need_input 时给出预设回答。"""
@@ -165,6 +199,26 @@ class NullReporter(Reporter):
         if isinstance(value, bool):
             return value
         return str(value).strip().lower() in ("y", "yes", "ok", "是", "true", "1")
+
+    def choose(self, title: str, options: list, question: str = "") -> Optional[list]:
+        self._emit(20, str(title))
+        if question:
+            self._emit(20, str(question))
+        for index, option in enumerate(options, 1):
+            self._emit(20, "{:>4}. {}".format(index, option))
+        value = self._next_answer((title or "") + (question or ""),
+                                  list(range(len(options))))
+        if value is None:
+            return None
+        if isinstance(value, (list, tuple, set)):
+            return [int(x) for x in value]
+        text = str(value).strip()
+        if text.lower() in ("q", "quit", "cancel", "取消"):
+            return None
+        if text.lower() in ("", "all", "全部", "*"):
+            return list(range(len(options)))
+        chosen = parse_chapter_selection(text, len(options))
+        return [i - 1 for i in sorted(chosen)]
 
     def on(self, keyword: str, hook: Callable[..., Any]) -> None:
         """按问题关键字挂钩子，避免依赖提问顺序。"""

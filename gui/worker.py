@@ -72,6 +72,21 @@ class QueueReporter(Reporter):
             raise TaskCancelled("用户在确认时取消了任务")
         return bool(value)
 
+    def choose(self, title: str, options: list, question: str = "") -> Optional[list]:
+        payload = {"title": title, "options": list(options), "question": question}
+        reply: "queue.Queue[Any]" = queue.Queue(1)
+        self.events.put(("choose", payload, reply))
+        while True:
+            try:
+                value = reply.get(timeout=0.2)
+                break
+            except queue.Empty:
+                # 超时轮询而不是无限等待：这样「取消」才有机会生效
+                self.check_cancel()
+        if value is None:
+            raise TaskCancelled("用户在选择章节时取消了任务")
+        return [int(x) for x in value]
+
 
 class BackgroundRunner:
     """一次只跑一个任务的后台执行器。"""

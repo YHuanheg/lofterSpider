@@ -2291,6 +2291,621 @@ def t_archive_pagination():
     return "两页衔接：第二页 c0-param2 = 第一页最后一条 time，共 3 条"
 
 
+@check("作者文章断点续传/增量更新：状态映射、跳过旧文、只补新、覆盖更新")
+def t_author_txt_incremental_resume():
+    from lofter.config import Account, AuthorTxtConfig
+    from lofter.reporter import NullReporter
+    from lofter.tasks import author_txt
+    from lofter.tasks.base import TaskContext
+
+    with tempfile.TemporaryDirectory() as tmp:
+        calls = []
+        update_mode = [False]
+        bodies = {"u1": "正文一", "u2": "正文二", "u3": "正文三"}
+
+        def fake_get(session, url, **kwargs):
+            calls.append(url)
+            body = "更新后的正文一" if (url == "u1" and update_mode[0]) else bodies[url]
+            return '<div class="content"><div class="text"><p>{}</p></div></div>'.format(body)
+
+        old_get = author_txt.get_text
+        old_comments = author_txt.fetch_comments
+        author_txt.get_text = fake_get
+        author_txt.fetch_comments = lambda ctx, parse: []
+        try:
+            def blog(key, title):
+                return {"url": key, "time": "2026-01-01", "title": title,
+                        "print_title": title, "blog_type": "article"}
+            b1, b2, b3 = blog("u1", "文章一"), blog("u2", "文章二"), blog("u3", "文章三")
+            f1 = "文章一 by 测试作者.txt"
+            f2 = "文章二 by 测试作者.txt"
+            f3 = "文章三 by 测试作者.txt"
+            cfg = AuthorTxtConfig(author_url="https://writer.lofter.com/", base_dir=tmp)
+            expect(cfg.skip_existing is True, "默认应开启已保存文章跳过")
+
+            ctx1 = TaskContext(Account(), NullReporter(), tmp)
+            saved1 = author_txt.save_file(ctx1, cfg, [b1, b2], "测试作者", "writer", tmp)
+            expect(saved1 == [f1, f2], "首次保存文件名不对：{}".format(saved1))
+            expect(calls == ["u1", "u2"], "首次应只请求两篇正文：{}".format(calls))
+            state_path = os.path.join(tmp, author_txt.STATE_FILE)
+            expect(os.path.exists(state_path), "状态文件没生成")
+            state = json.load(open(state_path, encoding="utf-8"))
+            expect(set(state["posts"]) == {"u1", "u2"}, "状态映射不对：{}".format(state))
+
+            # 增量：只补新增，旧文章一个正文请求都不发
+            calls.clear()
+            ctx2 = TaskContext(Account(), NullReporter(), tmp)
+            saved2 = author_txt.save_file(ctx2, cfg, [b1, b2, b3], "测试作者", "writer", tmp)
+            expect(saved2 == [f1, f2, f3], "增量后的全部文件名不对：{}".format(saved2))
+            expect(calls == ["u3"], "增量应只请求新文章 u3：{}".format(calls))
+            expect(ctx2.stats.get("已存在跳过") == 2 and ctx2.stats.get("已保存文章") == 1,
+                   "增量统计不对：{}".format(ctx2.stats))
+
+            # 断点：状态还在但文件丢了 → 重抓写回原文件名，不是 (2)
+            os.remove(os.path.join(tmp, f2))
+            calls.clear()
+            ctx3 = TaskContext(Account(), NullReporter(), tmp)
+            saved3 = author_txt.save_file(ctx3, cfg, [b1, b2], "测试作者", "writer", tmp)
+            expect(calls == ["u2"], "只应补缺失的第二篇：{}".format(calls))
+            expect(saved3 == [f1, f2], "补回后的文件名不对：{}".format(saved3))
+            expect(os.path.exists(os.path.join(tmp, f2)) and
+                   not os.path.exists(os.path.join(tmp, "文章二 by 测试作者(2).txt")),
+                   "补回时不该生成重名副本")
+
+            # 保存更新：skip_existing=False 重抓并原地覆盖，不生成副本
+            calls.clear()
+            update_mode[0] = True
+            cfg_up = AuthorTxtConfig(author_url="https://writer.lofter.com/", base_dir=tmp,
+                                     skip_existing=False)
+            ctx4 = TaskContext(Account(), NullReporter(), tmp)
+            saved4 = author_txt.save_file(ctx4, cfg_up, [b1], "测试作者", "writer", tmp)
+            expect(calls == ["u1"] and saved4 == [f1],
+                   "更新模式应重抓并覆盖原文件：{} {}".format(calls, saved4))
+            body = open(os.path.join(tmp, f1), encoding="utf-8").read()
+            expect("更新后的正文一" in body, "旧文件没被更新")
+            expect(not os.path.exists(os.path.join(tmp, "文章一 by 测试作者(2).txt")),
+                   "更新模式不该生成 (2) 副本")
+            expect(ctx4.stats.get("已更新文章") == 1, "更新统计不对：{}".format(ctx4.stats))
+
+            # 兼容旧输出：无状态文件时，同名非空旧文件应认作已保存并补记状态
+            os.remove(state_path)
+            calls.clear()
+            ctx5 = TaskContext(Account(), NullReporter(), tmp)
+            saved5 = author_txt.save_file(ctx5, cfg, [b1], "测试作者", "writer", tmp)
+            expect(saved5 == [f1] and calls == [],
+                   "无状态时同名旧文件应跳过且不发请求：{} {}".format(saved5, calls))
+            expect(os.path.exists(state_path), "跳过旧文件后应补齐状态文件")
+        finally:
+            author_txt.get_text = old_get
+            author_txt.fetch_comments = old_comments
+    return "状态映射 + 增量只发新请求 + 缺文件补回原名 + 更新原位覆盖 + 旧输出兼容"
+
+
+@check("作者图片断点续传：失败保留重试 + 已存在图片跳过 + 原子写盘")
+def t_author_img_resume_retry_skip():
+    from lofter.config import Account, AuthorImgConfig
+    from lofter.errors import NetworkError
+    from lofter.progress import read_json, read_text, write_json
+    from lofter.reporter import NullReporter
+    from lofter.tasks import author_img
+    from lofter.tasks.base import TaskContext
+    from lofter.utils import sanitize_filename
+
+    with tempfile.TemporaryDirectory() as tmp:
+        old_get = author_img.get_text
+        old_sleep = author_img.polite_sleep
+        old_fetch = author_img.fetch_bytes
+        author_img.polite_sleep = lambda *args, **kwargs: None
+        try:
+            ctx = TaskContext(Account(), NullReporter(), tmp)
+            cfg = AuthorImgConfig(author_url="https://writer.lofter.com/", base_dir=tmp)
+            expect(cfg.skip_existing is True, "图片默认应跳过已存在文件")
+            paths = author_img.init_state_files(tmp, ctx)
+
+            # 解析阶段：u1 失败保留、u2 成功；重跑重试 u1，成功后标记 finished
+            def fake_get_fail(session, url, **kwargs):
+                if url == "u1":
+                    raise NetworkError("temporary fail")
+                return 'var im = "https://imglf1.lf127.net/img/a.jpg";'
+
+            author_img.get_text = fake_get_fail
+            blogs = [{"blog_url": "u1", "time": "2026-01-01"},
+                     {"blog_url": "u2", "time": "2026-01-02"}]
+            author_img.parse_blogs_info(ctx, cfg, blogs, [], "作者", "writer", tmp, paths, {})
+            pending = read_json(paths[author_img.BLOGS_FILE], []) or []
+            expect([b["blog_url"] for b in pending] == ["u1"],
+                   "失败博客应保留待重试：{}".format(pending))
+            imgs = read_json(paths[author_img.IMGS_FILE], []) or []
+            expect(len(imgs) == 1, "成功博客的图片应写入待下载：{}".format(imgs))
+
+            author_img.get_text = lambda session, url, **kwargs: 'var im = "https://imglf1.lf127.net/img/b.jpg";'
+            author_img.parse_blogs_info(ctx, cfg, pending,
+                                        read_json(paths[author_img.PARSED_FILE], []) or [],
+                                        "作者", "writer", tmp, paths, {})
+            expect(read_text(paths[author_img.BLOGS_FILE]).strip() == author_img.FINISHED,
+                   "重试成功后应标记 finished")
+            imgs = read_json(paths[author_img.IMGS_FILE], []) or []
+            expect(len(imgs) == 2, "两篇博客的图片应都进待下载：{}".format(imgs))
+
+            # 下载阶段：a.jpg 已存在跳过；i2 失败保留；i3 成功原子落盘
+            author_dir = os.path.join(tmp, "img", "作者[writer]")
+            os.makedirs(author_dir, exist_ok=True)
+            pic_a = sanitize_filename("a.jpg")
+            pic_b = sanitize_filename("b.jpg")
+            pic_c = sanitize_filename("c.jpg")
+            with open(os.path.join(author_dir, pic_a), "wb") as fp:
+                fp.write(b"already")
+            todo = [{"img_url": "i1", "pic_name": "a.jpg"},
+                    {"img_url": "i2", "pic_name": "b.jpg"},
+                    {"img_url": "i3", "pic_name": "c.jpg"}]
+            fetch_calls = []
+
+            def fake_fetch_fail(session, url, **kwargs):
+                fetch_calls.append(url)
+                if url == "i2":
+                    raise NetworkError("img down")
+                return b"NEW"
+
+            author_img.fetch_bytes = fake_fetch_fail
+            saved = []
+            author_img.download_img(ctx, todo, saved, "作者", "writer",
+                                    "https://writer.lofter.com/", tmp, paths, 10, True)
+            expect(fetch_calls == ["i2", "i3"],
+                   "已存在图片应跳过不请求；只请求 i2/i3：{}".format(fetch_calls))
+            expect(open(os.path.join(author_dir, pic_a), "rb").read() == b"already",
+                   "已存在图片不应被覆盖")
+            expect(open(os.path.join(author_dir, pic_c), "rb").read() == b"NEW",
+                   "新图片内容不对")
+            expect(ctx.stats.get("图片已存在跳过") == 1, "跳过统计不对：{}".format(ctx.stats))
+            pending_imgs = read_json(paths[author_img.IMGS_FILE], []) or []
+            expect([i["img_url"] for i in pending_imgs] == ["i2"],
+                   "失败图片应保留待重试：{}".format(pending_imgs))
+
+            # 重试下载失败的那张，成功后 finished
+            ctx2 = TaskContext(Account(), NullReporter(), tmp)
+            fetch_calls.clear()
+            author_img.fetch_bytes = lambda session, url, **kwargs: (fetch_calls.append(url) or b"RETRY")
+            saved2 = []
+            author_img.download_img(ctx2, pending_imgs, saved2, "作者", "writer",
+                                    "https://writer.lofter.com/", tmp, paths, 10, True)
+            expect(fetch_calls == ["i2"], "重试应只下失败的那张：{}".format(fetch_calls))
+            expect(open(os.path.join(author_dir, pic_b), "rb").read() == b"RETRY",
+                   "重试图片内容不对")
+            expect(read_text(paths[author_img.IMGS_FILE]).strip() == author_img.FINISHED,
+                   "全部图片完成后应标记 finished")
+        finally:
+            author_img.get_text = old_get
+            author_img.polite_sleep = old_sleep
+            author_img.fetch_bytes = old_fetch
+    return "失败博客/图片保留重试 + 完成后 finished + 已存在图片跳过 + 原子替换"
+
+@check("合集断点强化：0 字节残留不算已下载 + 原子写章节 + 关跳过=更新覆盖")
+def t_collection_resume_empty_atomic():
+    from lofter import tasks as tasks_pkg
+    from lofter.config import Account, CollectionConfig
+    from lofter.reporter import NullReporter
+    from lofter.tasks import collection as collection_module
+    from lofter.tasks.base import TaskContext
+
+    class _Api:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def collection_meta(self, collection_id):
+            return {"id": collection_id, "name": "断点合集", "post_count": 3,
+                    "blog_id": "1", "author": "作者甲", "tags": [], "description": ""}
+
+        def page_count(self, post_count, page_size):
+            return 1
+
+        def iter_collection_pages(self, collection_id, **kwargs):
+            yield PROBE_COLLECTION_ITEMS
+
+        def post_detail(self, blog_id, post_id):
+            return {}
+
+    original = collection_module.AppApi
+    collection_module.AppApi = _Api
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            account = Account()
+            account.login_auth = "probe"
+            cfg = CollectionConfig(source="collection_id", collection_id="123456",
+                                   base_dir=tmp, save_format="txt", img_mode="使用原链接",
+                                   save_index=False, save_json=False, merge_into_one=False)
+            ctx1 = TaskContext(account, NullReporter(), tmp)
+            tasks_pkg.get_task("collection").run(ctx1, cfg)
+            cdir = os.path.join(tmp, "collection", "断点合集")
+            chapter2 = os.path.join(cdir, "002_第二章 再会.txt")
+            expect(os.path.getsize(chapter2) > 0, "第一章运行应写出章节")
+
+            # 模拟中断留下的 0 字节文件：不能算已保存，应重抓补回
+            open(chapter2, "w").close()
+            ctx2 = TaskContext(account, NullReporter(), tmp)
+            tasks_pkg.get_task("collection").run(ctx2, cfg)
+            expect(ctx2.stats.get("已保存章节") == 1 and ctx2.stats.get("已存在跳过") == 2,
+                   "0 字节章节应被重下，其余两章跳过：{}".format(ctx2.stats))
+            expect("正文二" in open(chapter2, encoding="utf-8").read(),
+                   "0 字节章节重下后内容不对")
+            expect(not os.path.exists(chapter2 + ".part"), "原子写临时文件没清理")
+
+            # 关掉「已下载的章节跳过」= 全部重抓覆盖已有文件（保存更新），不产生副本
+            cfg_update = CollectionConfig(source="collection_id", collection_id="123456",
+                                          base_dir=tmp, save_format="txt", img_mode="使用原链接",
+                                          save_index=False, save_json=False, merge_into_one=False,
+                                          skip_existing=False)
+            ctx3 = TaskContext(account, NullReporter(), tmp)
+            tasks_pkg.get_task("collection").run(ctx3, cfg_update)
+            expect(ctx3.stats.get("已保存章节") == 3, "更新模式应重存 3 章：{}".format(ctx3.stats))
+            expected_files = {"001_第一章 初遇.txt", "002_第二章 再会.txt", "003_第三章 归途.txt"}
+            expect(set(os.listdir(cdir)) == expected_files,
+                   "更新模式不该生成重名副本：{}".format(os.listdir(cdir)))
+    finally:
+        collection_module.AppApi = original
+    return "0 字节重下 + 跳过其余 + .part 清理 + skip_existing=False 原位覆盖 3 章"
+
+@check("章节选择表达式：单章 / 区间 / 到末尾 / 中文分隔 / 非法格式拦截")
+def t_chapter_selection_parse():
+    from lofter.config import CollectionConfig
+    from lofter.errors import ConfigError
+    from lofter.utils import parse_chapter_selection, validate_chapter_selection
+
+    expect(parse_chapter_selection("1-3,5,8-", 10) == {1, 2, 3, 5, 8, 9, 10},
+           "单章/区间/到末尾解析错误")
+    expect(parse_chapter_selection("-2，4、6 8~10；99-120", 10) == {1, 2, 4, 6, 8, 9, 10},
+           "中文分隔/开头区间/超范围忽略解析错误")
+    expect(parse_chapter_selection("1—3", 5) == {1, 2, 3}, "全角破折号区间未识别")
+    expect(parse_chapter_selection("5-", 0) == set(), "空合集应返回空集合")
+    expect(parse_chapter_selection("", 10) == set(), "空表达式应返回空集合（由调用方视为全部）")
+    for bad in ("0", "abc", "3-1", "1--2", "-", "1-2-3"):
+        try:
+            validate_chapter_selection(bad)
+        except ConfigError:
+            pass
+        else:
+            raise AssertionError("非法章节表达式未拦截：{}".format(bad))
+    bad_cfg = CollectionConfig(source="collection_id", collection_id="123",
+                               chapter_select="1-abc")
+    try:
+        bad_cfg.validate()
+    except ConfigError:
+        pass
+    else:
+        raise AssertionError("配置校验没拦截非法 chapter_select")
+    return "1-3,5,8- / -2 / 中文分隔 / 超范围忽略 / 6 种非法格式拦截"
+
+
+@check("合集选择性下载：保留原编号、导航只在选中章之间、目录标注未下载、合并汇总")
+def t_collection_selective_download():
+    import copy
+    from lofter import tasks as tasks_pkg
+    from lofter.config import Account, CollectionConfig
+    from lofter.reporter import NullReporter
+    from lofter.tasks import collection as collection_module
+    from lofter.tasks.base import TaskContext
+
+    class _Api:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def collection_meta(self, collection_id):
+            return {"id": collection_id, "name": "断点合集", "post_count": 3,
+                    "blog_id": "1", "author": "作者甲", "tags": [], "description": ""}
+
+        def page_count(self, post_count, page_size):
+            return 1
+
+        def iter_collection_pages(self, collection_id, **kwargs):
+            yield copy.deepcopy(PROBE_COLLECTION_ITEMS)
+
+        def post_detail(self, blog_id, post_id):
+            return {}
+
+    original = collection_module.AppApi
+    collection_module.AppApi = _Api
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            account = Account()
+            account.login_auth = "probe"
+            common = dict(source="collection_id", collection_id="123456",
+                          base_dir=tmp, save_format="txt", img_mode="使用原链接",
+                          save_index=True, save_json=True, merge_into_one=True)
+            cfg1 = CollectionConfig(chapter_select="1,3", **common)
+            ctx1 = TaskContext(account, NullReporter(), tmp)
+            tasks_pkg.get_task("collection").run(ctx1, cfg1)
+            cdir = os.path.join(tmp, "collection", "断点合集")
+            files = set(os.listdir(cdir))
+            expect("001_第一章 初遇.txt" in files and "003_第三章 归途.txt" in files,
+                   "应保存第 1/3 章并保留原编号：{}".format(files))
+            expect("002_第二章 再会.txt" not in files, "未选中的第 2 章不应下载")
+            expect(ctx1.stats.get("选中章节") == 2 and ctx1.stats.get("已保存章节") == 2,
+                   "选中/保存统计不对：{}".format(ctx1.stats))
+            ch1 = open(os.path.join(cdir, "001_第一章 初遇.txt"), encoding="utf-8").read()
+            ch3 = open(os.path.join(cdir, "003_第三章 归途.txt"), encoding="utf-8").read()
+            expect("003_第三章 归途.txt" in ch1 and "002_第二章 再会.txt" not in ch1,
+                   "第 1 章的下一篇应是选中的第 3 章，不能指向未下载的第 2 章")
+            expect("001_第一章 初遇.txt" in ch3, "第 3 章的上一篇应是选中的第 1 章")
+            merged = open(os.path.join(cdir, "断点合集 完整版.txt"), encoding="utf-8").read()
+            expect("初遇" in merged and "归途" in merged and "再会" not in merged,
+                   "完整版应只含本次选中的章节")
+            index1 = open(os.path.join(cdir, "断点合集 目录.txt"), encoding="utf-8").read()
+            expect("第二章 再会（未下载）" in index1 and "（未下载）" in index1,
+                   "目录应把未下载的第 2 章标成（未下载）：{}".format(index1))
+            expect("001_第一章 初遇.txt" in index1 and "003_第三章 归途.txt" in index1,
+                   "目录应链接已下载章节")
+            raw = json.load(open(os.path.join(cdir, "断点合集.json"), encoding="utf-8"))
+            expect(len(raw) == 3, "原始 JSON 应保留合集全部章节数据")
+
+            # 再选第 2 章：补下 002，目录/完整版汇总磁盘上已有的 1+2+3 章
+            cfg2 = CollectionConfig(chapter_select="2", **common)
+            ctx2 = TaskContext(account, NullReporter(), tmp)
+            tasks_pkg.get_task("collection").run(ctx2, cfg2)
+            expect(os.path.exists(os.path.join(cdir, "002_第二章 再会.txt")),
+                   "第二次选择没补下第 2 章")
+            index2 = open(os.path.join(cdir, "断点合集 目录.txt"), encoding="utf-8").read()
+            expect("（未下载）" not in index2, "补全后目录不应再有未下载标记")
+            merged2 = open(os.path.join(cdir, "断点合集 完整版.txt"), encoding="utf-8").read()
+            expect("初遇" in merged2 and "再会" in merged2 and "归途" in merged2,
+                   "补全后完整版应汇总磁盘上已有的全部 3 章")
+            expect("第 5 章" not in merged2 and "第 2 章" in merged2,
+                   "合并版章节号应使用原序号")
+
+            # 排除章节：不填只选、只填排除 = 全部里去掉第 2 章（1、3 已存在则跳过）
+            cfg3 = CollectionConfig(chapter_exclude="2", **common)
+            ctx3 = TaskContext(account, NullReporter(), tmp)
+            tasks_pkg.get_task("collection").run(ctx3, cfg3)
+            expect(ctx3.stats.get("选中章节") == 2 and ctx3.stats.get("已存在跳过") == 2,
+                   "排除章节后应只剩 1/3 两章并命中已存在跳过：{}".format(ctx3.stats))
+
+        # 单个文件模式：带章节选择时每次按所选重建（旧文件不能把新选择跳过）
+        with tempfile.TemporaryDirectory() as tmp2:
+            common2 = dict(source="collection_id", collection_id="123456",
+                           base_dir=tmp2, save_format="txt", img_mode="使用原链接",
+                           save_layout="单个文件")
+            cfg_s1 = CollectionConfig(chapter_select="1", **common2)
+            ctx_s1 = TaskContext(account, NullReporter(), tmp2)
+            tasks_pkg.get_task("collection").run(ctx_s1, cfg_s1)
+            out_path = os.path.join(tmp2, "collection", "断点合集", "断点合集 完整版.txt")
+            text1 = open(out_path, encoding="utf-8").read()
+            expect("初遇" in text1 and "归途" not in text1, "单文件选择第 1 章内容不对")
+            cfg_s3 = CollectionConfig(chapter_select="3", **common2)
+            ctx_s3 = TaskContext(account, NullReporter(), tmp2)
+            tasks_pkg.get_task("collection").run(ctx_s3, cfg_s3)
+            text3 = open(out_path, encoding="utf-8").read()
+            expect("归途" in text3 and "初遇" not in text3,
+                   "单文件换章节选择应重建，而不是被旧文件跳过")
+            expect(len([n for n in os.listdir(os.path.dirname(out_path)) if n.endswith(".txt")]) == 1,
+                   "单个文件模式应只出一个正文文件")
+    finally:
+        collection_module.AppApi = original
+    return "保留原编号 / 导航只跳选中章 / 目录标注未下载并汇总 / 合并版汇总已有章 / 单文件按选择重建"
+
+@check("多选接口：NullReporter/CliReporter/QueueReporter 都能按标题选择")
+def t_choose_reporter():
+    import io
+    import queue
+    import threading
+    from lofter.errors import TaskCancelled
+    from lofter.reporter import NullReporter, CliReporter
+    from gui.worker import QueueReporter
+
+    null = NullReporter()
+    null.interactive = True
+    null.on("选择要下载的章节", lambda question: "1、3")
+    picked = null.choose("选择要下载的章节", ["第一篇", "第二篇", "第三篇"])
+    expect(picked == [0, 2], "NullReporter 多选解析不对：{}".format(picked))
+    expect("第一篇" in null.text and "3. 第三篇" in null.text,
+           "选择列表应把文章名打印/记录出来：{}".format(null.text))
+    cancelled = NullReporter()
+    cancelled.interactive = True
+    cancelled.on("选择要下载的章节", lambda question: None)
+    expect(cancelled.choose("选择要下载的章节", ["甲", "乙"]) is None, "取消应返回 None")
+
+    stream = io.StringIO()
+    cli = CliReporter()
+    cli._stream = stream
+    cli.ask = lambda question, default="": "2-3"
+    picked_cli = cli.choose("选择要下载的章节", ["甲", "乙", "丙"])
+    expect(picked_cli == [1, 2], "CliReporter 多选解析不对：{}".format(picked_cli))
+    expect("2. 乙" in stream.getvalue() and "3. 丙" in stream.getvalue(),
+           "CliReporter 应把标题列表打印出来：{}".format(stream.getvalue()))
+
+    events = queue.Queue()
+    reporter = QueueReporter(events)
+    result = {}
+
+    def ask_worker():
+        result["value"] = reporter.choose("选择要下载的章节", ["A", "B"], "请勾选")
+
+    thread = threading.Thread(target=ask_worker)
+    thread.start()
+    kind, payload, reply = events.get(timeout=3)
+    expect(kind == "choose" and payload["options"] == ["A", "B"] and "请勾选" in payload["question"],
+           "GUI 队列事件不对：{}".format(payload))
+    reply.put([1])
+    thread.join(timeout=3)
+    expect(result.get("value") == [1], "QueueReporter 没收到 GUI 返回的选择：{}".format(result))
+    return "Null 解析+标题记录 / 取消 None / CLI 列表 / GUI 队列往返"
+
+
+@check("合集下载前显示文章名勾选：只下勾选章 / 取消不下载 / 关闭开关不弹")
+def t_collection_pick_chapters_interactive():
+    import copy
+    from lofter import tasks as tasks_pkg
+    from lofter.config import Account, CollectionConfig
+    from lofter.errors import TaskCancelled
+    from lofter.reporter import NullReporter
+    from lofter.tasks import collection as collection_module
+    from lofter.tasks.base import TaskContext
+
+    class _Api:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def collection_meta(self, collection_id):
+            return {"id": collection_id, "name": "选章合集", "post_count": 3,
+                    "blog_id": "1", "author": "作者甲", "tags": [], "description": ""}
+
+        def page_count(self, post_count, page_size):
+            return 1
+
+        def iter_collection_pages(self, collection_id, **kwargs):
+            yield copy.deepcopy(PROBE_COLLECTION_ITEMS)
+
+        def post_detail(self, blog_id, post_id):
+            return {}
+
+    original = collection_module.AppApi
+    collection_module.AppApi = _Api
+    try:
+        account = Account()
+        account.login_auth = "probe"
+        def make_cfg(tmp, **extra):
+            return CollectionConfig(source="collection_id", collection_id="123456",
+                                    base_dir=tmp, save_format="txt", img_mode="使用原链接",
+                                    save_index=False, save_json=False, merge_into_one=False,
+                                    **extra)
+        # 1) 弹窗列出 3 篇文章名，只勾 1、3（输入 1、3），确认后只下 1/3
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(tmp)
+            expect(cfg.pick_chapters is True, "默认应开启下载前选择文章")
+            reporter = NullReporter()
+            reporter.interactive = True
+            reporter.on("选择要下载的章节", lambda question: "1、3")
+            ctx = TaskContext(account, reporter, tmp)
+            tasks_pkg.get_task("collection").run(ctx, cfg)
+            text = reporter.text
+            for title in ("第一章 初遇", "第二章 再会", "第三章 归途"):
+                expect(title in text, "选择列表里缺少文章名「{}」：{}".format(title, text))
+            expect("1. 第一章 初遇" in text and "2. 第二章 再会" in text,
+                   "选择列表没有序号+文章名")
+            cdir = os.path.join(tmp, "collection", "选章合集")
+            files = set(os.listdir(cdir))
+            expect("001_第一章 初遇.txt" in files and "003_第三章 归途.txt" in files,
+                   "应只下载勾选的第 1/3 章：{}".format(files))
+            expect("002_第二章 再会.txt" not in files, "未勾选的第 2 章不应下载")
+            expect(ctx.stats.get("选中章节") == 2 and ctx.stats.get("已保存章节") == 2,
+                   "交互选择后的统计不对：{}".format(ctx.stats))
+
+        # 2) 用户取消选择 → 任务取消，不下载任何章节
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(tmp)
+            reporter = NullReporter()
+            reporter.interactive = True
+            reporter.on("选择要下载的章节", lambda question: None)
+            ctx = TaskContext(account, reporter, tmp)
+            try:
+                tasks_pkg.get_task("collection").run(ctx, cfg)
+            except TaskCancelled:
+                pass
+            else:
+                raise AssertionError("取消选择章节应抛出 TaskCancelled")
+            cdir = os.path.join(tmp, "collection", "选章合集")
+            txts = [n for n in os.listdir(cdir) if n.endswith(".txt")] if os.path.isdir(cdir) else []
+            expect(txts == [], "取消选择后不应保存任何章节：{}".format(txts))
+
+        # 3) 关掉「下载前显示文章名让我选择」→ 不弹列表，直接全部保存
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(tmp, pick_chapters=False)
+            reporter = NullReporter()
+            reporter.interactive = True
+            def fail_if_asked(question):
+                raise AssertionError("关闭开关后不应弹选择列表")
+            reporter.on("选择要下载的章节", fail_if_asked)
+            ctx = TaskContext(account, reporter, tmp)
+            tasks_pkg.get_task("collection").run(ctx, cfg)
+            cdir = os.path.join(tmp, "collection", "选章合集")
+            files = set(os.listdir(cdir))
+            expect(len([n for n in files if n.endswith(".txt")]) == 3,
+                   "关闭弹窗后应直接保存全部 3 章：{}".format(files))
+    finally:
+        collection_module.AppApi = original
+    return "弹窗列出文章名+序号 / 勾选后才下载 / 取消不下载 / 开关可关闭"
+
+@check("选择窗口鼠标语义：普通点击单选 / Ctrl 加减选 / Shift 连选 / Ctrl+Shift 追加 / 搜索过滤")
+def t_choice_click_modifiers():
+    from gui.app import apply_choice_click
+
+    # 初始全选（默认状态）：普通点击 2 → 只选 2
+    checked = [True] * 6
+    anchor = apply_choice_click(checked, None, 2, range(6))
+    expect(checked == [False, False, True, False, False, False] and anchor == 2,
+           "普通点击应只选这一行：{} anchor={}".format(checked, anchor))
+    # Ctrl+点击 4 → 保留 2 并加选 4；再 Ctrl+点击 2 → 取消 2
+    anchor = apply_choice_click(checked, anchor, 4, range(6), ctrl=True)
+    expect(checked == [False, False, True, False, True, False] and anchor == 4,
+           "Ctrl+点击应切换单行且不影响其它行：{} anchor={}".format(checked, anchor))
+    anchor = apply_choice_click(checked, anchor, 2, range(6), ctrl=True)
+    expect(checked == [False, False, False, False, True, False] and anchor == 2,
+           "Ctrl+点击已选行应取消勾选：{} anchor={}".format(checked, anchor))
+    # Shift+点击 5：从锚点 2 到 5 连选（范围外清空）
+    anchor = apply_choice_click(checked, anchor, 5, range(6), shift=True)
+    expect(checked == [False, False, True, True, True, True] and anchor == 2,
+           "Shift+点击应连选 2..5（含端点）：{} anchor={}".format(checked, anchor))
+    # Shift+点击 0：锚点保持 2，选 0..2
+    anchor = apply_choice_click(checked, anchor, 0, range(6), shift=True)
+    expect(checked == [True, True, True, False, False, False] and anchor == 2,
+           "Shift+点击反向区间应选 0..2：{} anchor={}".format(checked, anchor))
+    # Ctrl+Shift+点击 4：保留已有 0..2 再追加 2..4 → 0..4
+    anchor = apply_choice_click(checked, anchor, 4, range(6), shift=True, ctrl=True)
+    expect(checked == [True, True, True, True, True, False] and anchor == 2,
+           "Ctrl+Shift+点击应追加一段且保留范围外：{} anchor={}".format(checked, anchor))
+    # 搜索过滤后 Shift 只连选可见行（隐藏的 1、3 不应被勾上）
+    checked = [False] * 5
+    anchor = apply_choice_click(checked, None, 0, [0, 2, 4])
+    anchor = apply_choice_click(checked, anchor, 4, [0, 2, 4], shift=True)
+    expect(checked == [True, False, True, False, True] and anchor == 0,
+           "Shift 应只作用于搜索过滤后的可见行：{} anchor={}".format(checked, anchor))
+    # 锚点被搜索过滤掉时，Shift 退化成普通点击（只选当前行）
+    checked = [False] * 5
+    checked[1] = True
+    anchor = apply_choice_click(checked, 1, 4, [0, 2, 4], shift=True)
+    expect(checked == [False, False, False, False, True] and anchor == 4,
+           "锚点不可见时 Shift 应只选当前行：{} anchor={}".format(checked, anchor))
+    return "普通单选 / Ctrl 加减选 / Shift 连选（含反向/过滤后）/ Ctrl+Shift 追加 / 隐藏锚点退化"
+
+@check("文章链接反查合集 ID：control_frame 的 blogId 截到 & 前 + 使用数字 postId")
+def t_resolve_collection_id_numeric_postid():
+    from lofter.config import Account, CollectionConfig
+    from lofter.net import extract_blog_id, extract_post_id
+    from lofter.reporter import NullReporter
+    from lofter.tasks import collection as cm
+    from lofter.tasks.base import TaskContext
+
+    html = ('<html><body><iframe id="control_frame" '
+            'src="//www.lofter.com/control?blogId=1941667742&postId=11720780987">'
+            '</iframe></body></html>')
+    expect(extract_blog_id(html) == "1941667742",
+           "blogId 应截到 & 前，不能带 postId：{}".format(extract_blog_id(html)))
+    expect(extract_post_id(html) == "11720780987",
+           "control_frame 里的数字 postId 没取到：{}".format(extract_post_id(html)))
+    old_style = '<html><body><iframe id="control_frame" src="//www.lofter.com/control?blogId=12345"></iframe></body></html>'
+    expect(extract_blog_id(old_style) == "12345", "不带 postId 的旧式 control_frame 应照常提取")
+    expect(extract_post_id(old_style) == "", "没有 postId 参数应返回空串")
+    expect(extract_post_id("<html><body></body></html>") == "", "没有 control_frame 应返回空串")
+
+    called = {}
+    class _Api:
+        def post_detail(self, blog_id, post_id):
+            called["args"] = (blog_id, post_id)
+            return {"collectionId": 18790054, "title": "x"}
+
+    old_get = cm.get_text
+    cm.get_text = lambda *args, **kwargs: html
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = TaskContext(Account(), NullReporter(), tmp)
+            cfg = CollectionConfig(source="article",
+                                   url="https://momo6794870.lofter.com/post/73bb7f9e_2ba9cecbb")
+            cid, how = cm.resolve_collection_id(ctx, cfg, _Api())
+            expect(called.get("args") == ("1941667742", "11720780987"),
+                   "详情接口应收到数字 blogId + 数字 postId：{}".format(called))
+            expect(cid == "18790054" and "详情" in how,
+                   "应从详情接口反查到合集 18790054：{} {}".format(cid, how))
+    finally:
+        cm.get_text = old_get
+    return "blogId=1941667742（截断 &postId）/ postId=11720780987 / 反查到合集 18790054"
+
 # ====================================================================== main
 def main() -> int:
     parser = argparse.ArgumentParser(description="lofterSpider 离线冒烟测试")

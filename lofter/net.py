@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import random
+import re
 import time
 from typing import Mapping, Optional
 from urllib.parse import urlsplit
@@ -27,6 +28,7 @@ __all__ = [
     "make_session",
     "login_session",
     "extract_blog_id",
+    "extract_post_id",
     "post_dwr",
     "get_text",
     "fetch_bytes",
@@ -102,19 +104,45 @@ def login_session(login_key: str, login_auth: str, reporter=None) -> requests.Se
     return session
 
 
+def _control_frame_src(html: str) -> str:
+    """取页面里隐藏的 ``control_frame`` iframe 地址；没有就抛异常。"""
+    page = etree.HTML(html)
+    return page.xpath("//body//iframe[@id='control_frame']/@src")[0]
+
+
 def extract_blog_id(html: str, *, what: str = "用户主页") -> str:
     """从 ``<iframe id="control_frame" src="...blogId=xxx">`` 里抠出数字 id。
 
+    文章页的 src 往往同时带 ``&postId=...``，必须按参数边界截断——之前直接
+    ``src.split("blogId=")[1]`` 会把后面的 ``&postId=...`` 一起当成 blogId 传给接口。
     拿不到通常意味着没登录（或 cookie 过期），抛 :class:`AuthError`。
     """
     try:
-        page = etree.HTML(html)
-        src = page.xpath("//body//iframe[@id='control_frame']/@src")[0]
-        return src.split("blogId=")[1]
+        src = _control_frame_src(html)
     except (IndexError, AttributeError, TypeError) as exc:
         raise AuthError(
             "{}登录验证失败，拿不到 blogId。请检查 login_key/login_auth 是否有效、是否过期。".format(what)
         ) from exc
+    match = re.search(r"[?&]blogId=(\d+)", src)
+    if not match:
+        raise AuthError(
+            "{}登录验证失败，拿不到 blogId。请检查 login_key/login_auth 是否有效、是否过期。".format(what)
+        )
+    return match.group(1)
+
+
+def extract_post_id(html: str) -> str:
+    """从文章页 ``control_frame`` 的 src 里取数字 postId；没有则返回空串。
+
+    反查「文章属于哪个合集」时，App 详情接口需要数字 postId，不能传 permalink
+    （如 ``73bb7f9e_2ba9cecbb``，接口会返回 status 500 / 查不到合集）。
+    """
+    try:
+        src = _control_frame_src(html)
+    except (IndexError, AttributeError, TypeError):
+        return ""
+    match = re.search(r"[?&]postId=(\d+)", src)
+    return match.group(1) if match else ""
 
 
 def post_dwr(session: requests.Session, url: str, data: Mapping[str, str],
