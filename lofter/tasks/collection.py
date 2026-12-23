@@ -51,7 +51,7 @@ from .. import templates
 from ..appapi import AppApi, find_collection_id, to_int
 from ..config import CollectionConfig
 from ..download import download_many, urls_of
-from ..errors import ConfigError, LofterError, NetworkError, ParseError
+from ..errors import ConfigError, LofterError, NetworkError, ParseError, TaskCancelled
 from ..net import extract_blog_id, fetch_bytes, get_text
 from ..utils import (detect_img_type, literal_list, pick_best_img_url, sanitize_filename,
                      ts_to_datetime_str)
@@ -494,11 +494,15 @@ def fetch_records_follow(ctx: TaskContext, cfg: CollectionConfig) -> tuple[dict,
 # ============================================================ 保存
 def download_chapter_images(ctx: TaskContext, cfg: CollectionConfig, record: dict,
                             image_dir: str, index: int, body: str = "") -> tuple[dict, dict]:
-    """并发下载一章里出现的图片。
+    """按「文章图片」这个选项决定：下载本章图片，还是保留原链接。
 
     返回 ``(url→相对路径, url→绝对路径)``。**不返回正文**——正文的本地化留到
     :func:`render_chapter` 里做，这样同一章要渲染两种形态（逐章文件 + 合并形态）时
     **图片只下载一次**。
+
+    * ``img_mode = 下载到本地``：存进 ``images/``，正文里换成本地相对路径；
+    * ``img_mode = 使用原链接``：**直接返回空映射**，正文里保持原始图片链接，
+      不建 ``images/`` 目录、一个请求也不发。
 
     下载失败的图片不进映射表，于是正文里仍是原始远程链接，同时伴随一条告警；
     绝不因为一张图挂掉整章。
@@ -507,6 +511,10 @@ def download_chapter_images(ctx: TaskContext, cfg: CollectionConfig, record: dic
     （参考项目在这里把传入的文件名覆盖成了「第 0 张图」的名字，导致第 1 张之后的图
     全部写进同一个文件、而正文引用的文件名永远不存在——不能照搬。）
     """
+    if not cfg.download_images:
+        ctx.debug("「文章图片」选了使用原链接，本章不下载图片")
+        return {}, {}
+
     urls = urls_of(body, record["content_html"], record["photo_urls"])
     if not urls:
         return {}, {}
@@ -517,9 +525,11 @@ def download_chapter_images(ctx: TaskContext, cfg: CollectionConfig, record: dic
             for order, url in enumerate(urls, 1)}
     referer = record["url"] or None
     cookies = ctx.account.cookie_dict()
+    # 复用「网络失败重试次数」：图床会中途断流，fetch_bytes 内部用 Range 续传
+    retries = max(1, int(cfg.max_retries))
 
     def fetcher(url: str) -> bytes:
-        return fetch_bytes(None, url, referer=referer, cookies=cookies)
+        return fetch_bytes(None, url, referer=referer, cookies=cookies, retries=retries)
 
     report = download_many(urls, fetcher, workers=max(1, int(cfg.img_workers)),
                            reporter=ctx.reporter, desc="下载图片")
@@ -876,6 +886,9 @@ def save_collection(ctx: TaskContext, cfg: CollectionConfig, meta: dict, records
 def _export_epub(ctx: TaskContext, cfg: CollectionConfig, meta: dict, collection_dir: str,
                  collection_name: str, chapters: list[dict], images: list[tuple]) -> None:
     """导出 EPUB；任何失败都只告警，不影响已经落盘的正文。"""
+    if not cfg.download_images:
+        ctx.warn("「文章图片」选了使用原链接，EPUB 里的图片仍是远程地址，"
+                 "部分阅读器可能不显示；想离线带图看书请改成「下载到本地」")
     usable, reason = epub_export.available()
     if not usable:
         ctx.warn("跳过 EPUB 导出：需要额外安装（{}）。原因：{}".format(
@@ -951,6 +964,10 @@ class CollectionTask(BaseTask):
                     save_collection(ctx, cfg, meta, records, base_dir=base_dir, batch=batch)
                     success += 1
                     ctx.count("成功合集")
+                except TaskCancelled:
+                    # 「取消」不是「这个合集失败了」——直接往上抛：
+                    # 既不该记成「失败合集」，更不该继续下一个
+                    raise
                 except (LofterError, OSError) as exc:
                     # 逐个隔离：一个合集失败绝不能中断后面的（参考项目就是裸 for 中断整批）
                     ctx.count("失败合集")

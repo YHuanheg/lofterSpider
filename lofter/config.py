@@ -579,8 +579,11 @@ class CollectionConfig(AppApiConfig):
         Field("save_format", "保存格式", "choice", default="txt", choices=("txt", "md"),
               help="txt=纯文本（与本项目其它任务一致）；md=Markdown，图片用 ![]() 引用",
               group="保存内容"),
-        Field("save_img", "下载正文里的图片", "bool", default=True,
-              help="存到合集目录下的 images/，正文里替换成本地相对路径", group="保存内容"),
+        Field("img_mode", "文章图片", "choice", default="下载到本地",
+              choices=("下载到本地", "使用原链接"),
+              help="下载到本地=图片存到合集目录的 images/，正文里换成本地相对路径（可离线看图）；"
+                   "使用原链接=完全不下载图片，正文里保留原始图片链接（更快、省流量，看图需联网）",
+              group="保存内容"),
         Field("img_workers", "图片并发下载数", "int", default=3,
               help="1 = 串行。调太高容易被图床限流，建议不超过 5", group="保存内容"),
         Field("export_epub", "额外导出一本 EPUB", "bool", default=False,
@@ -617,7 +620,7 @@ class CollectionConfig(AppApiConfig):
     max_chapters: int = 0
     save_layout: str = "按章节分文件"
     save_format: str = "txt"
-    save_img: bool = True
+    img_mode: str = "下载到本地"
     img_workers: int = 3
     export_epub: bool = False
     include_tags: bool = True
@@ -712,6 +715,24 @@ class CollectionConfig(AppApiConfig):
             raise ConfigError("每页抓多少章必须大于 0")
         if self.img_workers < 1:
             raise ConfigError("图片并发下载数必须大于等于 1")
+
+    @property
+    def download_images(self) -> bool:
+        """是否把正文图片下载到本地（「文章图片」选了「使用原链接」时为 False）。"""
+        return not str(self.img_mode).startswith("使用")
+
+    @classmethod
+    def from_dict(cls, data: Optional[dict]) -> "CollectionConfig":
+        """兼容更早版本的 ``save_img`` 布尔开关，迁移成 ``img_mode``。
+
+        v2.3 时这一项是勾选框 ``save_img``。改名成下拉 ``img_mode`` 后，老配置里的
+        ``save_img`` 会变成未知键被忽略、静默回到默认的「下载到本地」——
+        对当初特意关掉它的人来说就是行为被改回去了。这里显式迁移一次。
+        """
+        data = dict(data or {})
+        if "img_mode" not in data and "save_img" in data:
+            data["img_mode"] = "下载到本地" if to_bool(data["save_img"]) else "使用原链接"
+        return super().from_dict(data)
 
 
 CONFIG_CLASSES = {

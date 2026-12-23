@@ -997,7 +997,7 @@ def t_collection_e2e():
         with tempfile.TemporaryDirectory() as tmp:
             cfg = CollectionConfig(
                 source="collection_id", collection_id="123456", base_dir=tmp,
-                save_format="txt", save_img=False, include_tags=True, add_nav=True,
+                save_format="txt", img_mode="使用原链接", include_tags=True, add_nav=True,
                 save_index=True, save_json=True, merge_into_one=True,
                 skip_existing=True, merge_filename="完整版",
             )
@@ -1040,7 +1040,7 @@ def t_collection_e2e():
 
             # 标题过滤
             cfg3 = CollectionConfig(source="collection_id", collection_id="123456",
-                                    base_dir=tmp, save_img=False, skip_existing=False,
+                                    base_dir=tmp, img_mode="使用原链接", skip_existing=False,
                                     save_index=False, save_json=False, title_filter="第二章")
             reporter3 = NullReporter()
             ctx3 = tasks_pkg.TaskContext(account, reporter3, tmp)
@@ -1177,7 +1177,7 @@ def t_collection_images():
     from lofter.tasks.base import TaskContext
 
     with tempfile.TemporaryDirectory() as tmp:
-        cfg = CollectionConfig(save_img=True, img_workers=4, save_format="md")
+        cfg = CollectionConfig(img_mode="下载到本地", img_workers=4, save_format="md")
         account = Account()
         account.login_auth = "probe"
         ctx = TaskContext(account, NullReporter(), tmp)
@@ -1202,7 +1202,9 @@ def t_collection_images():
         original = cm.fetch_bytes
         fetched: list = []
 
-        def fake_fetch(session, url, referer=None, cookies=None, timeout=60):
+        def fake_fetch(session, url, *args, **kwargs):
+            # 用宽松签名：真实 fetch_bytes 以后加参数（比如 retries）时，
+            # 这里不会因为签名不匹配抛 TypeError 而被 _fetch_one 当成「下载失败」吞掉
             fetched.append(url)
             if url.endswith("b.png"):
                 raise NetworkError("模拟失败")
@@ -1238,7 +1240,7 @@ def t_collection_images():
                "逐章形态应带「合集：…」行：{}".format(standalone[:200]))
 
         # 要求合并时，章节要换成「书的一章」形态
-        cfg_merged = CollectionConfig(save_img=False, save_format="md", merge_into_one=True)
+        cfg_merged = CollectionConfig(img_mode="使用原链接", save_format="md", merge_into_one=True)
         _, merged2, _, _ = cm.compose_chapter(
             ctx, cfg_merged, record, 3, 3, meta, image_dir)
         expect(merged2 is not None, "开启合并后应产出合并形态")
@@ -1248,7 +1250,7 @@ def t_collection_images():
 
         # 单个文件模式也要拿到合并形态
         _, merged3, _, _ = cm.compose_chapter(
-            ctx, CollectionConfig(save_img=False, save_layout="单个文件"),
+            ctx, CollectionConfig(img_mode="使用原链接", save_layout="单个文件"),
             record, 3, 3, meta, image_dir)
         expect(merged3 is not None, "单个文件模式必须产出合并形态")
     return "一图一任务、命名按序号、失败降级、两种形态（逐章 / 合并）正确"
@@ -1290,7 +1292,7 @@ def t_collection_batch():
         with tempfile.TemporaryDirectory() as tmp:
             cfg = CollectionConfig(source="collection_id",
                                    collection_id=["111", "222", "333"],
-                                   base_dir=tmp, save_img=False,
+                                   base_dir=tmp, img_mode="使用原链接",
                                    save_index=False, save_json=False)
             expect(cfg.collection_ids == ["111", "222", "333"], "多 ID 解析错误")
             account = Account()
@@ -1539,7 +1541,7 @@ def t_collection_single_file():
 
             # ---- 单个文件模式
             cfg = CollectionConfig(source="collection_id", collection_id="777", base_dir=tmp,
-                                   save_layout="单个文件", save_img=False)
+                                   save_layout="单个文件", img_mode="使用原链接")
             result = run(cfg)
             collection_dir = os.path.join(tmp, "collection", "测试合集")
             files = sorted(os.listdir(collection_dir))
@@ -1575,14 +1577,14 @@ def t_collection_single_file():
             # ---- 文件名跟随「合并版文件名」
             cfg_renamed = CollectionConfig(source="collection_id", collection_id="777",
                                            base_dir=tmp, save_layout="单个文件",
-                                           save_img=False, merge_filename="全本")
+                                           img_mode="使用原链接", merge_filename="全本")
             run(cfg_renamed)
             expect(os.path.exists(os.path.join(collection_dir, "测试合集 全本.txt")),
                    "文件名应跟随「合并版文件名」：{}".format(sorted(os.listdir(collection_dir))))
 
             # ---- 切回多文件模式：逐章文件 + 完整版共存，且不删用户已有文件
             cfg_multi = CollectionConfig(source="collection_id", collection_id="777",
-                                         base_dir=tmp, save_img=False, merge_into_one=True)
+                                         base_dir=tmp, img_mode="使用原链接", merge_into_one=True)
             result3 = run(cfg_multi)
             files3 = sorted(os.listdir(collection_dir))
             expect("001_第一章 初遇.txt" in files3 and "003_第三章 归途.txt" in files3,
@@ -1605,6 +1607,192 @@ def t_collection_single_file():
     finally:
         collection_module.AppApi = original
     return "只出一个文件 / 内联目录 / 整本断点 / 改名生效 / 切模式不删旧文件 / 两套章节形态"
+
+
+@check("图片下载断流续传（IncompleteRead 是实测最高频的失败）")
+def t_fetch_bytes_resume():
+    from lofter.errors import NetworkError
+    from lofter.net import fetch_bytes
+
+    full = b"x" * 1000
+
+    class _Resp:
+        def __init__(self, chunks, status=200, headers=None):
+            self._chunks = chunks
+            self.status_code = status
+            self.headers = dict(headers or {})
+
+        def iter_content(self, size):
+            for chunk in self._chunks:
+                yield chunk
+
+        def close(self):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class _Session:
+        def __init__(self, script):
+            self.script = list(script)
+            self.headers: list = []
+
+        def get(self, url, headers=None, cookies=None, timeout=None, stream=False):
+            self.headers.append(dict(headers or {}))
+            return self.script.pop(0)
+
+    # ① 第一次只收到 400 字节 → 第二次带 Range 把剩下的 600 拿回来
+    session = _Session([
+        _Resp([full[:400]], 200, {"Content-Length": "1000"}),
+        _Resp([full[400:]], 206, {"Content-Range": "bytes 400-999/1000",
+                                  "Content-Length": "600"}),
+    ])
+    data = fetch_bytes(session, "https://img/a.jpg", retries=3)
+    expect(data == full, "续传后的内容应与原始一致，实际 {} 字节".format(len(data)))
+    expect(len(session.headers) == 2,
+           "续传一次就该成功，实际请求 {} 次".format(len(session.headers)))
+    expect("Range" not in session.headers[0], "第一次不该带 Range")
+    expect(session.headers[1].get("Range") == "bytes=400-",
+           "第二次必须从断点续传：{}".format(session.headers[1]))
+    expect(all(h.get("Accept-Encoding") == "identity" for h in session.headers),
+           "续传必须关掉传输压缩，否则 Range 偏移量对不上、拼出来是坏文件")
+
+    # ② 服务端不吃 Range（返回 200 全量）→ 丢掉那半截，整份重来
+    session2 = _Session([
+        _Resp([full[:400]], 200, {"Content-Length": "1000"}),
+        _Resp([full], 200, {"Content-Length": "1000"}),
+    ])
+    data2 = fetch_bytes(session2, "https://img/b.jpg", retries=3)
+    expect(data2 == full, "服务端不支持 Range 时应整份重下，不能拼接")
+
+    # ③ 一直断流 → 重试耗尽后报错，且说明已重试几次、收到多少
+    session3 = _Session([_Resp([full[:400]], 200, {"Content-Length": "1000"}) for _ in range(3)])
+    try:
+        fetch_bytes(session3, "https://img/c.jpg", retries=3)
+        raise AssertionError("重试耗尽后应抛 NetworkError")
+    except NetworkError as exc:
+        expect("已重试 3 次" in str(exc), "报错应说明重试次数：{}".format(exc))
+        expect("400" in str(exc), "报错应说明收到多少字节：{}".format(exc))
+
+    # ④ 403 是 Referer / 防盗链问题，重试没意义 → 只请求一次
+    session4 = _Session([_Resp([], 403, {}) for _ in range(3)])
+    try:
+        fetch_bytes(session4, "https://img/d.jpg", retries=3)
+        raise AssertionError("403 应抛 NetworkError")
+    except NetworkError as exc:
+        expect("403" in str(exc), "报错应带状态码：{}".format(exc))
+    expect(len(session4.headers) == 1, "403 不该重试：{}".format(len(session4.headers)))
+    return "断点续传 / 不支持 Range 时整份重下 / 重试耗尽 / 403 不重试"
+
+
+@check("合集「文章图片」选项：使用原链接时一个请求都不发（回归哨兵）")
+def t_collection_img_mode():
+    from lofter.config import Account, CollectionConfig
+    from lofter.reporter import NullReporter
+    from lofter.tasks import collection as cm
+    from lofter.tasks.base import TaskContext
+
+    # ---- 映射与老配置迁移
+    expect(CollectionConfig().img_mode == "下载到本地", "默认应下载图片")
+    expect(CollectionConfig().download_images is True, "默认 download_images 应为 True")
+    expect(CollectionConfig(img_mode="使用原链接").download_images is False, "选项映射错误")
+    expect(CollectionConfig.from_dict({"save_img": False}).img_mode == "使用原链接",
+           "老的 save_img=False 必须迁移成「使用原链接」，否则行为被悄悄改回去")
+    expect(CollectionConfig.from_dict({"save_img": True}).img_mode == "下载到本地",
+           "老的 save_img=True 应迁移成「下载到本地」")
+    expect(CollectionConfig.from_dict({"save_img": "false"}).img_mode == "使用原链接",
+           "手写成字符串 'false' 也要能识别")
+    expect(CollectionConfig.from_dict({"save_img": False, "img_mode": "下载到本地"}).img_mode
+           == "下载到本地", "显式 img_mode 应优先于老的 save_img")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        account = Account()
+        account.login_auth = "probe"
+        ctx = TaskContext(account, NullReporter(), tmp)
+        image_dir = os.path.join(tmp, "images")
+        record = {"title": "带图的章", "url": "https://a.lofter.com/post/1_1",
+                  "content_html": '<p>看图</p><img src="https://imglf1.lf1.net/a.jpg"/>',
+                  "photo_urls": ["https://imglf1.lf1.net/a.jpg"],
+                  "tags": [], "author": "作者甲", "publish_time": ""}
+        meta = {"name": "测试合集", "author": "作者甲"}
+
+        original = cm.fetch_bytes
+        calls: list = []
+
+        def fake_fetch(*args, **kwargs):
+            calls.append(args[1] if len(args) > 1 else kwargs.get("url"))
+            return b"IMG"
+
+        cm.fetch_bytes = fake_fetch
+        try:
+            # ↓ 这几条就是「选项声明了但没人读」那个回归的哨兵：
+            #   之前 save_img 完全没被读取，勾不勾都会去下图片。
+            links_cfg = CollectionConfig(img_mode="使用原链接", save_format="md")
+            text, _, _, absolute = cm.compose_chapter(
+                ctx, links_cfg, record, 1, 1, meta, image_dir)
+            expect(calls == [], "「使用原链接」下绝不该发下载请求：{}".format(calls))
+            expect(not os.path.exists(image_dir), "「使用原链接」下不该建 images/ 目录")
+            expect("https://imglf1.lf1.net/a.jpg" in text, "正文应保留原始图片链接")
+            expect("images/" not in text, "正文里不该出现本地图片路径")
+            expect(absolute == {}, "不该有本地图片映射")
+
+            local_cfg = CollectionConfig(img_mode="下载到本地", save_format="md")
+            text2, _, _, absolute2 = cm.compose_chapter(
+                ctx, local_cfg, record, 2, 1, meta, image_dir)
+            expect(len(calls) == 1, "「下载到本地」应发一次请求：{}".format(calls))
+            expect("images/002-01.jpg" in text2, "正文应换成本地路径：{}".format(text2[:120]))
+            expect(os.path.exists(os.path.join(image_dir, "002-01.jpg")), "图片应落盘")
+            expect(len(absolute2) == 1, "应有一个本地图片映射")
+        finally:
+            cm.fetch_bytes = original
+    return "4 种老配置写法迁移 + 使用原链接零请求、不建目录、保留原链接"
+
+
+@check("合集批量：取消要向上抛，不能记成「合集处理失败」")
+def t_collection_cancel_not_failure():
+    from lofter.config import Account, CollectionConfig
+    from lofter.reporter import NullReporter
+    from lofter.tasks import collection as collection_module
+    from lofter.tasks import get_task
+    from lofter.tasks.base import TaskContext
+
+    class _CancelApi:
+        """模拟「抓到一半用户点了取消」。"""
+
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def collection_meta(self, collection_id):
+            raise TaskCancelled("用户点了取消")
+
+        def page_count(self, post_count, page_size):
+            return 1
+
+        def iter_collection_pages(self, collection_id, **kwargs):
+            return iter(())
+
+    original = collection_module.AppApi
+    collection_module.AppApi = _CancelApi
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = CollectionConfig(source="collection_id", collection_id=["111", "222"],
+                                   base_dir=tmp, img_mode="使用原链接")
+            account = Account()
+            account.login_auth = "probe"
+            ctx = TaskContext(account, NullReporter(), tmp)
+            try:
+                get_task("collection").run(ctx, cfg)
+                raise AssertionError("取消应该向上抛 TaskCancelled")
+            except TaskCancelled:
+                pass
+            expect(not ctx.stats.get("失败合集"),
+                   "取消不该被记成「失败合集」：{}".format(ctx.stats))
+    finally:
+        collection_module.AppApi = original
+    return "TaskCancelled 直接上抛，不污染失败统计"
 
 
 # ====================================================================== main

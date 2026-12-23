@@ -78,7 +78,7 @@ v1.x 是 7 个独立脚本，每个都能跑，但有几个结构性问题使「
 | `login_info.py` | `lofter/config.py` + `config/account.json` | 首次运行自动迁移 |
 | — | `lofter/errors.py` `lofter/reporter.py` `lofter/progress.py` | 新增：异常、反馈通道、断点语义 |
 | — | `cli/run.py` `main.py` `gui/` | 新增：两个前端 |
-| — | `tests/smoke_test.py` | 新增：33 个离线用例 |
+| — | `tests/smoke_test.py` | 新增：44 个离线用例 |
 | 其余旧脚本 | `legacy/`（`git mv`，历史保留） | 可随时对照/回退 |
 
 命令行入口有三条：
@@ -159,7 +159,7 @@ Python 3.12 把字符串里的无效转义从 `DeprecationWarning` 升级成 **`
 
 | 区域 | 能做什么 |
 | --- | --- |
-| **任务列表**（左） | 列出全部 6 个任务 + 一句话说明，点击切换 |
+| **任务列表**（左） | 列出全部 7 个任务 + 一句话说明，点击切换 |
 | **参数设置**（右·页1） | 按任务自动生成分组表单。支持的控件：单行文本、整数（非法输入直接拦住）、勾选框、下拉框、多行列表、JSON 文本框、目录选择器（带「浏览…」）、密码框（`login_auth` 打码，可勾选显示明文） |
 | **运行日志**（右·页2） | 分级着色（调试灰 / 普通黑 / 警告橙 / 错误红）、自动滚到最新、开始任务时自动切到本页 |
 | **进度区**（底部） | 确定型进度条（知道总数时显示 `当前/总数`）；不知道总数时自动切成跑马灯；右侧实时显示当前阶段 |
@@ -246,7 +246,7 @@ tkinter 不是线程安全的，所有控件操作必须回主线程，所以：
 ### 7.1 一键离线验证（推荐，不需要登录）
 
 ```bash
-<你的 python3.12> tests/smoke_test.py          # 33 个用例
+<你的 python3.12> tests/smoke_test.py          # 44 个用例
 <你的 python3.12> tests/smoke_test.py --no-gui # 无显示环境
 ```
 
@@ -274,7 +274,7 @@ tkinter 不是线程安全的，所有控件操作必须回主线程，所以：
 | --- | --- | --- |
 | 依赖 | `pip install -r requirements.txt` | 3.12 下全部装上（实测 requests 2.34.2 / lxml 6.1.3） |
 | 语法 | 冒烟测试的第 2 个用例 | 0 告警 |
-| CLI | `python main.py --list` / `--show-config like_share_tag` | 6 个任务、参数表带中文说明 |
+| CLI | `python main.py --list` / `--show-config like_share_tag` | 7 个任务、参数表带中文说明 |
 | 界面 | `python main.py` 或双击 `run_gui.bat` | 窗口打开、左右布局、切任务表单跟着变 |
 | 真抓 | 填好 `login_auth` 后跑一个小 tag | 日志滚动、进度条前进、`dir/tag_file/<tag>/` 出现产物 |
 
@@ -397,4 +397,5 @@ dir/collection/<合集名>/
   如果实际反了，用界面上的「章节顺序」按发布时间重排即可；
 * `l9` 的章节合并 v2（`merge_chapter_al`）保留但未接入界面；
 * `l4` 跑完仍会删除自己的进度文件（沿用老行为）；
-* 没有做 EPUB / PDF 导出（参考项目有），那属于功能扩展而非本次范围。
+* PDF 导出仍不做（中文字体必须嵌入、排版会丢，收益低于成本）；
+  EPUB 导出已在 v2.2 落地（`lofter/epub.py`，可选依赖 EbookLib）。
