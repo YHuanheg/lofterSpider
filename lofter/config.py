@@ -461,12 +461,13 @@ class BlogsConfig(BaseConfig):
 
 @dataclass
 class HomepageConfig(BaseConfig):
-    """l14：从主页翻页抠出所有博客链接（**能拿到仅自己可见的**，仅支持默认模板）。"""
+    """l14：从主页翻页抠出所有博客链接（支持多种主页模板，能拿到仅自己可见的）。"""
 
-    TITLE = "主页扫描（含仅自己可见，仅默认模板）"
+    TITLE = "主页扫描（多种模板，含仅自己可见）"
     FIELDS = (
         Field("url", "主页链接", "str", default="https://",
-              help="只能扫 lofter 默认模板（灰色良品）的主页，结尾带 /", group="基础设置"),
+              help="形如 https://xxx.lofter.com/；支持多种主页模板（默认模板 / m-post 卡片 / 图文流等），"
+                   "结尾带不带 / 都可以，?act=… 之类的多余参数会自动去掉", group="基础设置"),
         Field("output", "结果输出到", "str", default="links.txt",
               help="一行一个博客链接，可直接粘到「单篇保存」的链接列表里", group="输出"),
     ) + BaseConfig.COMMON_FIELDS
@@ -475,7 +476,8 @@ class HomepageConfig(BaseConfig):
     output: str = "links.txt"
 
     def validate(self) -> None:
-        if not self.url.startswith("http") or self.url.endswith("://"):
+        text = str(self.url or "").strip()
+        if not text or text.endswith("://") or text in ("http://", "https://"):
             raise ConfigError("请填写完整的主页链接，形如 https://xxx.lofter.com/")
 
 

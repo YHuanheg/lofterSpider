@@ -1954,6 +1954,158 @@ def t_collection_cancel_not_failure():
     return "TaskCancelled 直接上抛，不污染失败统计"
 
 
+@check("主页扫描：多种模板链接抽取 / 规范化去重 / 下一页识别")
+def t_homepage_extract_templates():
+    from lofter.tasks.homepage import (extract_post_links, find_next_page_url,
+                                       normalize_homepage_url, set_page_param)
+
+    home = "https://writer.lofter.com/"
+    m_post_html = """
+    <div class="m-post article">
+      <div class="cont"><h2><a href="https://writer.lofter.com/post/abc123_1001">标题</a></h2>
+      <div class="text"><p><a href="https://writer.lofter.com/post/abc123_1002?incantation=x#c">前文</a></p></div></div>
+      <div class="info">
+        <a href="https://writer.lofter.com/post/abc123_1001">2026-01-01</a>
+        <a href="https://writer.lofter.com/post/abc123_1001">热度</a>
+      </div>
+    </div>
+    <a href="https://other.lofter.com/post/def456_2001">别作者</a>
+    <a href="https://writer.lofter.com/about">关于</a>
+    <a href="/post/abc123_1003">相对链接</a>
+    """
+    links = extract_post_links(m_post_html, home)
+    expect(links == [
+        "https://writer.lofter.com/post/abc123_1001",
+        "https://writer.lofter.com/post/abc123_1002",
+        "https://writer.lofter.com/post/abc123_1003",
+    ], "m-post 模板抽取/去重/同域过滤不对：{}".format(links))
+
+    old_html = ('<div class="postwrapper"><div>'
+                '<div class="day"><a href="https://writer.lofter.com/post/abc123_2001">2026</a></div>'
+                '<div class="day"><a href="https://writer.lofter.com/post/abc123_2002">2026</a></div>'
+                '</div></div>')
+    expect(extract_post_links(old_html, home) == [
+        "https://writer.lofter.com/post/abc123_2001",
+        "https://writer.lofter.com/post/abc123_2002",
+    ], "默认模板（postwrapper/day）反而丢了")
+
+    json_html = ('<div id="app"></div><script>window.state={"posts":['
+                 '{"permalink":"https:\\/\\/writer.lofter.com\\/post\\/abc123_3001"},'
+                 '{"url":"http://writer.lofter.com/post/abc123_3002"}]}</script>')
+    expect(extract_post_links(json_html, home) == [
+        "https://writer.lofter.com/post/abc123_3001",
+        "https://writer.lofter.com/post/abc123_3002",
+    ], "内嵌 JSON 里的文章地址没兜住")
+    rel_json = '<script>var x = {"permalink":"/post/abc123_3003"};</script>'
+    expect(extract_post_links(rel_json, home) == ["https://writer.lofter.com/post/abc123_3003"],
+           "相对路径 JSON 兜底失败")
+
+    expect(normalize_homepage_url("https://writer.lofter.com/?act=qbdashboardlike#x")
+           == "https://writer.lofter.com/", "带 ?act 的主页链接没规范化")
+    expect(normalize_homepage_url("writer.lofter.com") == "https://writer.lofter.com/",
+           "无协议的主页链接没补全")
+    expect(set_page_param("https://writer.lofter.com/?act=x", 3)
+           == "https://writer.lofter.com/?page=3", "page 参数构造不对")
+
+    page1 = "https://writer.lofter.com/?page=1"
+    cases = [
+        ('<a class="next" href="?page=2&t=123" title="下一页"></a>',
+         "https://writer.lofter.com/?page=2&t=123"),
+        ('<a class="icon f-fr" href="?page=2">下一页</a>',
+         "https://writer.lofter.com/?page=2"),
+        ('<a class="nextpagelink" href="?page=2"></a>',
+         "https://writer.lofter.com/?page=2"),
+        ('<a class="nxt" href="?page=2"></a>', "https://writer.lofter.com/?page=2"),
+        ('<a class="scrollnxt" href="?page=2"></a>', "https://writer.lofter.com/?page=2"),
+        ('<a href="?page=2">2</a>', "https://writer.lofter.com/?page=2"),
+        ('<a href="/page/2">2</a>', "https://writer.lofter.com/page/2"),
+    ]
+    for markup, want in cases:
+        got = find_next_page_url(markup, page1, home)
+        expect(got == want, "下一页识别不对：{!r} -> {!r}".format(markup, got))
+    bad = ('<a class="prev" href="?page=0">上一页</a>'
+           '<a class="next" href="/tag/foo">下一页</a>'
+           '<a class="next" href="https://other.lofter.com/?page=2">下一页</a>'
+           '<a class="next" href="https://writer.lofter.com/post/abc123_9999">2</a>')
+    expect(find_next_page_url(bad, page1, home) == "",
+           "不该跟随上一页/跨域/文章或无关链接")
+    return "m-post/默认模板/JSON 兜底 + 去重同域 + 7 种下一页 + 误判拦截"
+
+
+@check("主页扫描任务：多模板翻页 / 跨页去重 / 无新链接自动停")
+def t_homepage_task_multitemplate():
+    from lofter import tasks as tasks_pkg
+    from lofter.config import Account, HomepageConfig
+    from lofter.reporter import NullReporter
+    from lofter.tasks import homepage as hm
+
+    calls = []
+    page1 = ('<a href="https://writer.lofter.com/post/abc_1001">1</a>'
+             '<a href="https://writer.lofter.com/post/abc_1002">2</a>'
+             '<a class="next" href="?page=2&t=111">下一页</a>')
+    page2 = ('<a href="https://writer.lofter.com/post/abc_1001">置顶重复</a>'
+             '<a href="https://writer.lofter.com/post/abc_1003">3</a>'
+             '<a href="/post/abc_1004">4</a>')
+    pages = {
+        "https://writer.lofter.com/?page=1": page1,
+        "https://writer.lofter.com/?page=2&t=111": page2,
+        "https://writer.lofter.com/?page=3": "<div>该页没有文章</div>",
+    }
+
+    def fake_fetch(ctx, homepage_url, page_url):
+        calls.append(page_url)
+        return pages.get(page_url, "")
+
+    original_fetch = hm.fetch_homepage_html
+    original_sleep = hm.time.sleep
+    hm.fetch_homepage_html = fake_fetch
+    hm.time.sleep = lambda _seconds: None
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = HomepageConfig(url="https://writer.lofter.com/?act=qbdashboardlike#top",
+                                 output="links.txt", base_dir=tmp)
+            account = Account()
+            account.login_auth = "probe"
+            ctx = tasks_pkg.TaskContext(account, NullReporter(), tmp)
+            tasks_pkg.get_task("homepage").run(ctx, cfg)
+            lines = open(os.path.join(tmp, "links.txt"), encoding="utf-8").read().splitlines()
+            expect(lines == [
+                "https://writer.lofter.com/post/abc_1001",
+                "https://writer.lofter.com/post/abc_1002",
+                "https://writer.lofter.com/post/abc_1003",
+                "https://writer.lofter.com/post/abc_1004",
+            ], "任务输出链接不对：{}".format(lines))
+            expect(calls == ["https://writer.lofter.com/?page=1",
+                             "https://writer.lofter.com/?page=2&t=111",
+                             "https://writer.lofter.com/?page=3"],
+                   "翻页路径不符合预期：{}".format(calls))
+
+        # 模板忽略 page 参数（每页返回同样的链接）时要停下，不能死循环
+        calls2 = []
+        stuck = '<a href="https://writer.lofter.com/post/abc_2001">1</a>'
+
+        def fake_fetch_stuck(ctx, homepage_url, page_url):
+            calls2.append(page_url)
+            return stuck
+
+        hm.fetch_homepage_html = fake_fetch_stuck
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = HomepageConfig(url="https://writer.lofter.com/", output="links.txt",
+                                 base_dir=tmp)
+            account = Account()
+            account.login_auth = "probe"
+            ctx = tasks_pkg.TaskContext(account, NullReporter(), tmp)
+            tasks_pkg.get_task("homepage").run(ctx, cfg)
+            lines = open(os.path.join(tmp, "links.txt"), encoding="utf-8").read().splitlines()
+            expect(lines == ["https://writer.lofter.com/post/abc_2001"],
+                   "不翻页模板的输出不对：{}".format(lines))
+            expect(len(calls2) == 2, "不翻页模板应探测第 2 页后停止：{}".format(calls2))
+    finally:
+        hm.fetch_homepage_html = original_fetch
+        hm.time.sleep = original_sleep
+    return "跟随 next 链接 + 回退 page=N + 跨页去重 + 模板不翻页自动停"
+
+
 # ====================================================================== main
 def main() -> int:
     parser = argparse.ArgumentParser(description="lofterSpider 离线冒烟测试")
