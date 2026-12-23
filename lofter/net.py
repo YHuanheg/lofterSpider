@@ -14,6 +14,7 @@ from __future__ import annotations
 import random
 import time
 from typing import Mapping, Optional
+from urllib.parse import urlsplit
 
 import requests
 from lxml.html import etree
@@ -134,14 +135,22 @@ def get_text(session: Optional[requests.Session], url: str, *,
              timeout: int = 30) -> str:
     """GET 一个 HTML 页面并返回 utf-8 正文。
 
-    给了 ``session`` 就走 session（沿用它已经设好的 Host/UA），否则用一套新请求头。
+    给了 ``session`` 就走 session（沿用 UA / cookie），否则用一套新请求头。
+    **Host 永远按目标 URL 填**：``ctx.session()`` 默认带的是 ``Host: www.lofter.com``，
+    拿它去请求作者子域名（``xxx.lofter.com/view``、文章页）会被服务端按 Host 路由到
+    www 上返回 404——作者主页抓取的 404 就是这么来的。
     """
-    headers = {"Referer": referer} if referer else None
+    headers = {}
+    host = urlsplit(url).netloc
+    if host:
+        headers["Host"] = host
+    if referer:
+        headers["Referer"] = referer
     try:
         if session is not None:
-            resp = session.get(url, headers=headers, cookies=cookies, timeout=timeout)
+            resp = session.get(url, headers=headers or None, cookies=cookies, timeout=timeout)
         else:
-            resp = requests.get(url, headers=get_headers(headers), cookies=cookies,
+            resp = requests.get(url, headers=get_headers(headers or None), cookies=cookies,
                                 timeout=timeout)
     except requests.RequestException as exc:
         raise NetworkError("请求 {} 失败：{}".format(url, exc)) from exc

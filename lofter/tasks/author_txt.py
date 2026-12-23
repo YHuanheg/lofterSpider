@@ -17,7 +17,7 @@ import re
 import shutil
 import time
 from collections import Counter
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from lxml.html import etree
 
@@ -28,7 +28,7 @@ from ..errors import ConfigError, NetworkError
 from ..net import extract_blog_id, get_text
 from ..progress import read_json
 from ..utils import (dedup_filename, filter_img_urls, js_unescape_utf8, tag_match,
-                     ts_to_datetime_str)
+                     normalize_author_url, repair_surrogates, ts_to_datetime_str)
 from .base import BaseTask, TaskContext
 
 __all__ = ["AuthorTxtTask"]
@@ -40,8 +40,11 @@ RE_IMG_OLD = re.compile(r'"(http[s]{0,1}://imglf\d.nosdn\d*.[0-9]{0,3}\d.net.*?)
 
 # --------------------------------------------------------------- 作者信息
 def resolve_author(ctx: TaskContext, author_url: str) -> tuple[str, str, str]:
-    html = get_text(ctx.session(), author_url + "/view",
-                    cookies=ctx.account.cookie_dict(), referer=author_url + "/view")
+    author_url = normalize_author_url(author_url) or author_url
+    host = urlsplit(author_url).netloc
+    view_url = author_url + "view"
+    html = get_text(ctx.session(host=host, referer=view_url), view_url,
+                    cookies=ctx.account.cookie_dict(), referer=view_url)
     page = etree.HTML(html)
     author_id = extract_blog_id(html, what="作者归档页")
 
@@ -163,6 +166,7 @@ def save_file(ctx: TaskContext, cfg: AuthorTxtConfig, blog_infos: list[dict],
     """逐篇保存文章/文本，返回保存下来的文件名（按归档顺序）。"""
     if not blog_infos:
         return []
+    author_name = repair_surrogates(author_name)
 
     # 用第一篇匹配模板，之后全部复用
     try:
@@ -226,7 +230,11 @@ def save_file(ctx: TaskContext, cfg: AuthorTxtConfig, blog_infos: list[dict],
         article = head + "\n\n\n\n" + article_content + "\n\n\n" + tail
         if comments:
             article += "\n\n\n-----评论-----\n\n" + "\n".join(comments)
+        # 评论/标题里的 JS 转义 emoji 可能变成代理码点，直接写 UTF-8 会抛
+        # UnicodeEncodeError: surrogates not allowed；合并成正常字符后再落盘。
+        article = repair_surrogates(article)
 
+        title = repair_surrogates(title)
         if blog_type == "article":
             file_name = "{} by {}.txt".format(title, author_name)
         else:
@@ -322,7 +330,8 @@ class AuthorTxtTask(BaseTask):
     def run(self, ctx: TaskContext, cfg: AuthorTxtConfig):
         cfg.validate()
         base_dir = self.base_dir_of(cfg)
-        author_id, author_ip, author_name = resolve_author(ctx, cfg.author_url)
+        author_url = normalize_author_url(cfg.author_url) or cfg.author_url
+        author_id, author_ip, author_name = resolve_author(ctx, author_url)
 
         article_root = os.path.join(base_dir, "article")
         # 与原脚本一致：作者名里的非法字符统一换成下划线（保证老用户的目录名不变）
@@ -331,14 +340,14 @@ class AuthorTxtTask(BaseTask):
             os.makedirs(path, exist_ok=True)
 
         ctx.stage("阶段1：获取归档页")
-        session = ctx.session(host=cfg.author_url.split("//")[1].replace("/", ""),
-                              referer=cfg.author_url + "/view")
+        session = ctx.session(host=urlsplit(author_url).netloc,
+                              referer=author_url + "view")
         entries = fetch_archive_entries(
-            session, cfg.author_url, author_id, query_num=50,
+            session, author_url, author_id, query_num=50,
             start_time=cfg.start_time, end_time=cfg.end_time,
             entry_pattern=ENTRY_PATTERN_TXT, reporter=ctx.reporter)
         blog_infos = parse_archive_txt_entries(
-            entries, cfg.author_url, author_name, start_time=cfg.start_time,
+            entries, author_url, author_name, start_time=cfg.start_time,
             end_time=cfg.end_time, reporter=ctx.reporter)
 
         if not blog_infos:

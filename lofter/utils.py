@@ -15,10 +15,12 @@ import os
 import re
 import time
 from typing import Iterable, Sequence
+from urllib.parse import urlsplit, urlunsplit
 
 __all__ = [
     "sanitize_filename",
     "sanitize_path_part",
+    "normalize_author_url",
     "dedup_filename",
     "parse_date_to_ts",
     "ts_ms_to_date",
@@ -33,6 +35,7 @@ __all__ = [
     "normalize_tags",
     "js_unescape_latin",
     "js_unescape_utf8",
+    "repair_surrogates",
     "literal_list",
     "safe_makedirs",
     "iter_in_chunks",
@@ -65,6 +68,24 @@ _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x0c\x0e-\x1f]")
 _LOFTER_IMG_NEW_RE = re.compile(r"http[s]{0,1}://imglf\d{0,1}.lf\d*.[0-9]{0,3}.net")
 # 「旧格式」站内图链接（2020 年 9 月之前）
 _LOFTER_IMG_OLD_RE = re.compile(r"http[s]{0,1}://imglf\d{0,1}.nosdn\d*.[0-9]{0,3}.net")
+
+
+def normalize_author_url(url: str) -> str:
+    """把作者主页链接规范成 ``scheme://host/``（补协议、补结尾斜杠、去掉查询/锚点）。
+
+    作者主页固定是域名根目录，所以多写的路径也收回 ``/``。无法解析成 http(s)
+    链接时返回空串。结尾有没有 ``/``、是否带 ``?act=…`` 都不影响。
+    """
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    if "://" not in text:
+        text = "https://" + text.lstrip("/")
+    parts = urlsplit(text)
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.netloc:
+        return ""
+    return urlunsplit((scheme, parts.netloc.lower(), "/", "", ""))
 
 
 # --------------------------------------------------------------------- 文件名
@@ -233,6 +254,23 @@ def tag_match(blog_tags: Sequence[str], target_tags: Sequence[str], mode: str) -
 
 
 # --------------------------------------------------------- DWR / JS 字符串
+def repair_surrogates(text: str) -> str:
+    """修复字符串里的 UTF-16 代理码点，保证能按 UTF-8 写盘。
+
+    JS 的 ``\\ud83d\\udc7f`` 这种 emoji 转义经 ``unicode_escape`` 还原后会变成
+    两个代理码点；UTF-8 不允许直接编码代理码点（写文件会抛
+    ``UnicodeEncodeError: surrogates not allowed``）。这里把成对的代理合并成
+    正常字符（👿），落单的代理替换成 ``U+FFFD``。没有代理码点时原样返回。
+    """
+    if not text or not any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        return text
+    try:
+        return (text.encode("utf-16-le", "surrogatepass")
+                    .decode("utf-16-le", errors="replace"))
+    except UnicodeError:
+        return "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in text)
+
+
 def js_unescape_latin(text: str) -> str:
     """还原 DWR 响应里的 JS 字符串转义（作者名 / 标题 / 正文）。
 
@@ -248,9 +286,10 @@ def js_unescape_latin(text: str) -> str:
     if not text:
         return ""
     try:
-        return text.encode("latin-1").decode("unicode_escape", errors="replace")
+        return repair_surrogates(
+            text.encode("latin-1").decode("unicode_escape", errors="replace"))
     except UnicodeEncodeError:
-        return text
+        return repair_surrogates(text)
 
 
 def js_unescape_utf8(text: str) -> str:
@@ -258,9 +297,10 @@ def js_unescape_utf8(text: str) -> str:
     if not text:
         return ""
     try:
-        return text.encode("utf-8").decode("unicode_escape", errors="replace")
+        return repair_surrogates(
+            text.encode("utf-8").decode("unicode_escape", errors="replace"))
     except (UnicodeEncodeError, UnicodeDecodeError):
-        return text
+        return repair_surrogates(text)
 
 
 def literal_list(raw: str) -> list:

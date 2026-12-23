@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from .errors import ConfigError
+from .utils import normalize_author_url
 
 __all__ = [
     "PROJECT_ROOT",
@@ -351,7 +352,7 @@ class AuthorImgConfig(BaseConfig):
     TITLE = "保存作者主页的图片（PC 端，走归档页）"
     FIELDS = (
         Field("author_url", "作者主页链接", "str", default="https://",
-              help="形如 https://xxx.lofter.com/ ，**结尾的斜杠不能少**",
+              help="形如 https://xxx.lofter.com/ ；结尾加不加 / 都可以，会自动补全",
               group="基础设置"),
         Field("start_time", "起始时间", "str", default="", help="yyyy-MM-dd，留空不限制",
               group="过滤"),
@@ -376,10 +377,8 @@ class AuthorImgConfig(BaseConfig):
     file_update_interval: int = 10
 
     def validate(self) -> None:
-        if not self.author_url.startswith("http") or self.author_url.endswith("://"):
+        if not normalize_author_url(self.author_url):
             raise ConfigError("请填写完整的作者主页链接，形如 https://xxx.lofter.com/")
-        if not self.author_url.endswith("/"):
-            raise ConfigError("作者主页链接结尾必须带 /")
 
 
 @dataclass
@@ -389,7 +388,7 @@ class AuthorTxtConfig(BaseConfig):
     TITLE = "保存作者主页的文章与文本（PC 端，走归档页）"
     FIELDS = (
         Field("author_url", "作者主页链接", "str", default="https://",
-              help="形如 https://xxx.lofter.com/ ，**结尾的斜杠不能少**",
+              help="形如 https://xxx.lofter.com/ ；结尾加不加 / 都可以，会自动补全",
               group="基础设置"),
         Field("target_tags", "只保留这些 tag（一行一个）", "list", default=None,
               help="留空=不过滤", group="过滤"),
@@ -424,10 +423,8 @@ class AuthorTxtConfig(BaseConfig):
     additional_chapter_index: bool = False
 
     def validate(self) -> None:
-        if not self.author_url.startswith("http") or self.author_url.endswith("://"):
+        if not normalize_author_url(self.author_url):
             raise ConfigError("请填写完整的作者主页链接，形如 https://xxx.lofter.com/")
-        if not self.author_url.endswith("/"):
-            raise ConfigError("作者主页链接结尾必须带 /")
 
 
 @dataclass

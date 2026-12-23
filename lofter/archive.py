@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import re
 from typing import Iterable
+from urllib.parse import urlsplit
 
 from .errors import ParseError
 from .net import get_headers, post_dwr
@@ -38,7 +39,6 @@ ENTRY_PATTERN_IMG = re.compile(r"s[\d]*.blogId.*\n.*noticeLinkTitle")
 ENTRY_PATTERN_TXT = re.compile(r"s[\d]*.blogId.*\n.*\n")
 
 _TIME_RE = re.compile(r"s[\d]*.time=(\d*);")
-_LAST_TIME_RE = re.compile(r"s%d\.time=(.*);s.*type")
 _IMG_URL_RE = re.compile(r'[\d]*.imgurl="(.*?)"')
 _PERMALINK_STRICT_RE = re.compile(r's[\d]*.permalink="(.*?)";')
 _PERMALINK_LOOSE_RE = re.compile(r's[\d]*.permalink="(.*)"')
@@ -66,11 +66,11 @@ def make_archive_data(author_id: str, query_num: int = 50) -> dict:
 
 def make_archive_head(author_url: str) -> dict:
     """归档接口需要的请求头。"""
-    host = author_url.split("//")[1].replace("/", "")
+    host = urlsplit(author_url).netloc
     return get_headers({
         "Host": host,
         "Origin": author_url,
-        "Referer": author_url + "/view",
+        "Referer": author_url + "view",
     })
 
 
@@ -96,6 +96,7 @@ def fetch_archive_entries(session, author_url: str, author_id: str, *,
 
     start_ts = parse_date_to_ts(start_time) if start_time else 0.0
     entries: list[str] = []
+    prev_anchor = ""
 
     while True:
         if reporter:
@@ -113,10 +114,17 @@ def fetch_archive_entries(session, author_url: str, author_id: str, *,
             if param < start_ts:
                 break
 
-        match = _LAST_TIME_RE.search(page_data)
-        if not match:
+        # 下一页的锚点 = 本页最后一条（最旧）博客的 time。
+        # 迁移时这里曾写成 ``s%d\.time=...`` 的固定正则（未代入 query_num-1），
+        # 永远匹配不到，导致只抓第一页 50 条就停。直接从条目里取时间更稳。
+        try:
+            anchor = _entry_timestamp(new_entries[-1]) if new_entries else ""
+        except ParseError:
+            anchor = ""
+        if not anchor or anchor == prev_anchor:
             break
-        data["c0-param2"] = "number:" + str(match.group(1))
+        prev_anchor = anchor
+        data["c0-param2"] = "number:" + anchor
 
         from .net import polite_sleep
         polite_sleep(1, 2, reporter)

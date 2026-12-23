@@ -2106,6 +2106,191 @@ def t_homepage_task_multitemplate():
     return "跟随 next 链接 + 回退 page=N + 跨页去重 + 模板不翻页自动停"
 
 
+@check("作者主页抓取：链接自动补斜杠 + Host 按目标域名 + 不再 404")
+def t_author_host_and_url():
+    from lofter.archive import make_archive_head
+    from lofter.config import AuthorImgConfig, AuthorTxtConfig
+    from lofter.errors import ConfigError
+    from lofter.net import get_text
+    from lofter.tasks import author_img, author_txt
+    from lofter.utils import normalize_author_url
+
+    expect(normalize_author_url("https://writer.lofter.com") == "https://writer.lofter.com/",
+           "不带结尾斜杠时没自动补上")
+    expect(normalize_author_url("https://writer.lofter.com/?act=x#y") == "https://writer.lofter.com/",
+           "查询串/锚点没去掉")
+    expect(normalize_author_url("writer.lofter.com") == "https://writer.lofter.com/",
+           "无协议时没补 https")
+    expect(normalize_author_url("") == "", "空链接应返回空串")
+
+    AuthorTxtConfig(author_url="https://writer.lofter.com").validate()
+    AuthorImgConfig(author_url="https://writer.lofter.com").validate()
+    for cls in (AuthorTxtConfig, AuthorImgConfig):
+        try:
+            cls(author_url="https://").validate()
+            raise AssertionError("空作者链接应被拦下")
+        except ConfigError:
+            pass
+
+    class _Resp:
+        status_code = 200
+        content = "<html>ok</html>".encode("utf-8")
+
+    class _FakeSession:
+        def __init__(self):
+            self.calls = []
+
+        def get(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            return _Resp()
+
+    fake = _FakeSession()
+    out = get_text(fake, "https://writer.lofter.com/view",
+                   referer="https://writer.lofter.com/", cookies={"k": "v"})
+    expect(out == "<html>ok</html>", "get_text 返回值不对")
+    call_url, kwargs = fake.calls[0]
+    expect(call_url == "https://writer.lofter.com/view", "请求 URL 不对")
+    expect(kwargs["headers"]["Host"] == "writer.lofter.com",
+           "Host 没按目标域名填：{}".format(kwargs["headers"]))
+    expect(kwargs["headers"]["Referer"] == "https://writer.lofter.com/", "Referer 丢了")
+    expect(kwargs["cookies"] == {"k": "v"}, "cookies 丢了")
+    get_text(fake, "https://www.lofter.com/")
+    expect(fake.calls[1][1]["headers"]["Host"] == "www.lofter.com", "www 域 Host 不对")
+
+    hdr = make_archive_head("https://writer.lofter.com/")
+    expect(hdr["Host"] == "writer.lofter.com", "归档请求 Host 不对：{}".format(hdr.get("Host")))
+    expect(hdr["Referer"] == "https://writer.lofter.com/view",
+           "归档 Referer 多斜杠/不对：{}".format(hdr.get("Referer")))
+
+    # resolve_author：输入不带结尾 / 也要拼成 .../view（不能是 //view 或 Host=www 导致 404）
+    html = ('<html><head><title>归档 - 测试作者</title></head><body>'
+            '<iframe id="control_frame" src="//www.lofter.com/control?blogId=12345">'
+            '</iframe></body></html>')
+    seen = []
+    called_urls = []
+
+    class _FakeCtx:
+        class _Acc:
+            def cookie_dict(self):
+                return {"ck": "cv"}
+        account = _Acc()
+
+        def session(self, host=None, referer=None):
+            sess = _FakeSession()
+            seen.append((sess, host, referer))
+            return sess
+
+        def log(self, *args, **kwargs):
+            pass
+
+        def ask(self, question, default=""):
+            return default
+
+    def _fake_get(session, url, **kwargs):
+        called_urls.append(url)
+        return html
+
+    orig_txt_get = author_txt.get_text
+    orig_img_get = author_img.get_text
+    author_txt.get_text = _fake_get
+    author_img.get_text = _fake_get
+    try:
+        ctx = _FakeCtx()
+        aid, ip, name = author_txt.resolve_author(ctx, "https://writer.lofter.com")
+        expect((aid, ip, name) == ("12345", "writer", "测试作者"),
+               "author_txt.resolve_author 结果不对：{}".format((aid, ip, name)))
+        expect(called_urls[-1] == "https://writer.lofter.com/view",
+               "归档页 URL 拼接不对：{}".format(called_urls[-1]))
+        expect(seen[-1][1] == "writer.lofter.com" and seen[-1][2] == "https://writer.lofter.com/view",
+               "resolve_author 的 session host/referer 不对：{}".format(seen[-1][1:]))
+        aid2, ip2, name2 = author_img.resolve_author(ctx, "https://writer.lofter.com")
+        expect((aid2, ip2, name2) == ("12345", "writer", "测试作者"),
+               "author_img.resolve_author 结果不对：{}".format((aid2, ip2, name2)))
+        expect(called_urls[-1] == "https://writer.lofter.com/view",
+               "author_img 归档页 URL 拼接不对：{}".format(called_urls[-1]))
+    finally:
+        author_txt.get_text = orig_txt_get
+        author_img.get_text = orig_img_get
+    return "补斜杠/去参数 + Host 按目标域名 + 归档头 + resolve_author 均正确"
+
+
+@check("作者评论含 emoji：代理字符修复 / JS 转义 / 保存不抛 UnicodeEncodeError")
+def t_surrogate_repair_author_txt():
+    from lofter.config import Account, AuthorTxtConfig
+    from lofter.reporter import NullReporter
+    from lofter.tasks import author_txt
+    from lofter.tasks.base import TaskContext
+    from lofter.utils import js_unescape_latin, js_unescape_utf8, repair_surrogates
+
+    emoji = "\U0001F47F"
+    packed = "\ud83d\udc7f"
+    expect(repair_surrogates("a" + packed + "b") == "a" + emoji + "b",
+           "成对代理字符没有合并回 emoji")
+    expect(repair_surrogates("a\ud83db") == "a\ufffdb", "孤立代理应替换成 U+FFFD")
+    expect(js_unescape_utf8(r"\ud83d\udc7f") == emoji, "评论 JS 转义里的 emoji 还原失败")
+    expect(js_unescape_latin(r"\ud83d\udc7f") == emoji, "latin 版 JS 转义 emoji 还原失败")
+
+    html = ('<html><body><div class="content"><div class="text">'
+            '<p>正文段落</p></div></div></body></html>')
+    old_get = author_txt.get_text
+    old_comments = author_txt.fetch_comments
+    author_txt.get_text = lambda session, url, **kwargs: html
+    author_txt.fetch_comments = lambda ctx, parse: ["2026-01-01 某人：好耶" + packed]
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = TaskContext(Account(), NullReporter(), tmp)
+            cfg = AuthorTxtConfig(author_url="https://writer.lofter.com/",
+                                  base_dir=tmp, get_comm=True)
+            blog = {"url": "https://writer.lofter.com/post/abc_1", "time": "2026-01-01",
+                    "title": "带评论的文章", "print_title": "带评论的文章",
+                    "blog_type": "article"}
+            saved = author_txt.save_file(ctx, cfg, [blog], "测试作者", "writer", tmp)
+            expect(saved == ["带评论的文章 by 测试作者.txt"],
+                   "保存文件名不对：{}".format(saved))
+            text = open(os.path.join(tmp, saved[0]), encoding="utf-8").read()
+            expect(emoji in text, "emoji 评论没有保存成正常字符：{}".format(repr(text[-60:])))
+            expect("\ud83d" not in text, "文件里仍残留代理字符")
+    finally:
+        author_txt.get_text = old_get
+        author_txt.fetch_comments = old_comments
+    return "代理对合并 / 孤立代理替换 / JS 转义 / 评论 emoji 写盘成功"
+
+
+@check("归档翻页：按最后一条时间继续，不会只抓第一页 50 篇")
+def t_archive_pagination():
+    from lofter import archive as arc
+    import lofter.net as net
+
+    page1 = ("s0.blogId=100;\ns0.time=3000;s0.type=1;\n"
+             "s1.blogId=101;\ns1.time=2000;s1.type=1;\n")
+    page2 = "s2.blogId=102;\ns2.time=1000;s2.type=1;\n"
+    calls = []
+
+    def fake_post_dwr(session, url, data):
+        calls.append(data["c0-param2"])
+        return page1 if len(calls) == 1 else page2
+
+    orig_post = arc.post_dwr
+    orig_sleep = net.polite_sleep
+    arc.post_dwr = fake_post_dwr
+    net.polite_sleep = lambda *args, **kwargs: None
+    try:
+        class _Session:
+            headers = {}
+
+        entries = arc.fetch_archive_entries(
+            _Session(), "https://writer.lofter.com/", "123",
+            query_num=2, entry_pattern=arc.ENTRY_PATTERN_TXT)
+        expect(len(calls) == 2, "应翻两页，实际请求 {} 次：{}".format(len(calls), calls))
+        expect(calls[1] == "number:2000",
+               "第二页时间锚点应取本页最后一条的 time：{}".format(calls[1]))
+        expect(len(entries) == 3, "两页共应拿到 3 条：{}".format(len(entries)))
+    finally:
+        arc.post_dwr = orig_post
+        net.polite_sleep = orig_sleep
+    return "两页衔接：第二页 c0-param2 = 第一页最后一条 time，共 3 条"
+
+
 # ====================================================================== main
 def main() -> int:
     parser = argparse.ArgumentParser(description="lofterSpider 离线冒烟测试")

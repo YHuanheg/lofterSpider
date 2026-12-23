@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import re
+from urllib.parse import urlsplit
 
 from lxml.html import etree
 
@@ -24,7 +25,8 @@ from ..config import AuthorImgConfig
 from ..errors import ConfigError, NetworkError
 from ..net import extract_blog_id, fetch_bytes, get_text, polite_sleep
 from ..progress import read_json, read_text, write_json
-from ..utils import detect_img_type, filter_img_urls, sanitize_filename, tag_match
+from ..utils import (detect_img_type, filter_img_urls, normalize_author_url,
+                     sanitize_filename, tag_match)
 from .base import BaseTask, TaskContext
 
 __all__ = ["AuthorImgTask"]
@@ -90,9 +92,11 @@ def _write_text(path: str, content: str) -> None:
 # --------------------------------------------------------------- 作者信息
 def resolve_author(ctx: TaskContext, author_url: str) -> tuple[str, str, str]:
     """返回 ``(author_id, author_ip, author_name)``。作者名解析失败时可人工输入。"""
-    html = get_text(ctx.session(), author_url + "/view",
-                    cookies=ctx.account.cookie_dict(),
-                    referer=author_url + "/view")
+    author_url = normalize_author_url(author_url) or author_url
+    host = urlsplit(author_url).netloc
+    view_url = author_url + "view"
+    html = get_text(ctx.session(host=host, referer=view_url), view_url,
+                    cookies=ctx.account.cookie_dict(), referer=view_url)
     page = etree.HTML(html)
     author_id = extract_blog_id(html, what="作者归档页")
 
@@ -102,7 +106,7 @@ def resolve_author(ctx: TaskContext, author_url: str) -> tuple[str, str, str]:
     author_ip = m.group(1)
 
     try:
-        author_name = page.xpath("//title//text()")[0]
+        author_name = page.xpath("//title//text()")[0].replace("归档 - ", "")
     except IndexError:
         author_name = ctx.ask("解析作者名时出现异常，请手动输入作者名", default=author_ip)
         if not author_name:
@@ -256,7 +260,8 @@ class AuthorImgTask(BaseTask):
         file_path = self.base_dir_of(cfg)
         os.makedirs(file_path, exist_ok=True)
 
-        author_id, author_ip, author_name = resolve_author(ctx, cfg.author_url)
+        author_url = normalize_author_url(cfg.author_url) or cfg.author_url
+        author_id, author_ip, author_name = resolve_author(ctx, author_url)
 
         if cfg.target_tags:
             ctx.log("tag 过滤已打开，只保存含 {} 的博客；没有 tag 的博客{}保留".format(
@@ -280,14 +285,14 @@ class AuthorImgTask(BaseTask):
                              file_path, paths, {})
         else:
             ctx.stage("阶段A：获取归档页并解析博客页")
-            session = ctx.session(host=cfg.author_url.split("//")[1].replace("/", ""),
-                                  referer=cfg.author_url + "/view")
+            session = ctx.session(host=urlsplit(author_url).netloc,
+                                  referer=author_url + "view")
             entries = fetch_archive_entries(
-                session, cfg.author_url, author_id, query_num=query_num,
+                session, author_url, author_id, query_num=query_num,
                 start_time=cfg.start_time, end_time=cfg.end_time,
                 entry_pattern=ENTRY_PATTERN_IMG, reporter=ctx.reporter)
             blogs_info = parse_archive_img_entries(
-                entries, cfg.author_url, start_time=cfg.start_time,
+                entries, author_url, start_time=cfg.start_time,
                 end_time=cfg.end_time, reporter=ctx.reporter)
             parsed_blogs_info = read_json(paths[PARSED_FILE], []) or []
             write_json(paths[BLOGS_FILE], blogs_info, indent=0)
@@ -304,7 +309,7 @@ class AuthorImgTask(BaseTask):
             imgs_info_saved = read_json(paths[SAVED_FILE], []) or []
             if imgs_info:
                 download_img(ctx, imgs_info, imgs_info_saved, author_name, author_ip,
-                             cfg.author_url, file_path, paths, cfg.file_update_interval)
+                             author_url, file_path, paths, cfg.file_update_interval)
                 ctx.log("所有图片保存完毕")
             else:
                 ctx.log("没有需要下载的图片")
