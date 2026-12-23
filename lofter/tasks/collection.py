@@ -8,7 +8,17 @@
 本项目**没有沿用它的实现**，因为它有三个硬伤：要装 Chrome + ChromeDriver、
 没有重试、没有断点续传。取而代之的是 **App 端接口**
 ``POST api.lofter.com/v1.1/postCollection.api``（``method=getCollectionDetail``）：
-每项的 ``post.content`` **就是完整正文 HTML**，一次请求 50 篇正文。
+一次请求 50 篇的正文 HTML。
+
+长文章（``post.type == 6``）要特别注意
+----------------------------------------
+接口对长文章的 ``post.content`` / ``post.validContent`` / ``post.digest`` **都只有摘要**，
+完整正文在 ``post.compositeContent``（次选 ``post.longInfo.content``），标题在
+``post.longInfo.title``（``post.title`` 恒为空）。只取 ``post.content`` 会写出一篇
+只有几十字的「第一章」，混在普通文章中间时尤其隐蔽——见 :func:`parse_item`。
+个别情况下列表接口连 ``compositeContent`` 都不给，则由
+ :func:`fill_missing_long_articles` 按 ``blogId`` / ``postId`` 回查单篇详情补全；
+仍然补不全才告警并计入「长文正文缺失」。
 
 五种「合集从哪来」（``source``）
 --------------------------------
@@ -60,6 +70,7 @@ from .base import BaseTask, TaskContext
 __all__ = [
     "CollectionTask", "Target", "parse_item", "parse_photo_links", "sort_records",
     "chapter_filename", "resolve_collection_id", "resolve_targets",
+    "fill_missing_long_articles", "LONG_ARTICLE_TYPE",
     "md_link_target", "md_link_text", "RE_IMG_SRC",
 ]
 
@@ -151,6 +162,44 @@ def parse_photo_links(raw) -> list[str]:
 
 
 # ============================================================ 记录解析
+LONG_ARTICLE_TYPE = 6  # App 接口里长文章的 post.type；正文不在 content 里
+
+
+def _long_info(post: dict) -> dict:
+    """取长文章的 ``longInfo``（标题 / 正文 / 简介都在这里）。
+
+    大多数接口返回的是 dict；个别版本给的是 JSON 字符串，这里一并兼容。
+    普通文章没有这个字段，返回空字典。
+    """
+    raw = post.get("longInfo")
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+    return {}
+
+
+def _pick_content_html(post: dict, long_info: dict) -> tuple[str, str]:
+    """选出一篇的正文 HTML，返回 ``(html, 来源)``。
+
+    这是长文章能完整保存的关键：合集接口（以及单篇详情接口）对
+    ``type=6`` 的长文章，``post.content`` / ``post.validContent`` / ``post.digest``
+    都**只是摘要**，完整正文在 ``post.compositeContent`` 里；
+    ``longInfo.content`` 是次一级的完整正文备份（可能比分页后的
+    compositeContent 少一点尾部内容）。普通文章没有这两个字段，走 ``content``。
+    """
+    composite = str(post.get("compositeContent") or "")
+    if composite.strip():
+        return composite, "compositeContent"
+    long_content = str(long_info.get("content") or "")
+    if long_content.strip():
+        return long_content, "longInfo"
+    return str(post.get("content") or ""), "content"
+
 def parse_item(item: dict, index: int = 0) -> dict:
     """把接口返回的一条 ``items[]`` 归一化成内部记录。"""
     item = item or {}
@@ -161,14 +210,20 @@ def parse_item(item: dict, index: int = 0) -> dict:
     if not isinstance(blog_info, dict):
         blog_info = post.get("blogInfo") if isinstance(post.get("blogInfo"), dict) else {}
 
+    long_info = _long_info(post)
     title = str(post.get("title") or "").strip()
+    if not title:
+        # 长文章的 post.title 恒为空，真正的标题在 longInfo.title
+        title = str(long_info.get("title") or "").strip()
     if not title:
         title = str(post.get("noticeLinkTitle") or "").strip()
     if not title:
         title = "无标题" if not index else "无标题_{:03d}".format(index)
 
     post_type = to_int(post.get("type"), 1)
-    content_html = str(post.get("content") or "")
+    content_html, content_source = _pick_content_html(post, long_info)
+    is_long_article = (post_type == LONG_ARTICLE_TYPE or bool(long_info)
+                       or content_source != "content")
     photo_urls = parse_photo_links(post.get("photoLinks") or post.get("photoLinksJson"))
 
     # 图片类型（type=2）的正文常常只有配文，图在 photoLinks 里，补到正文前面
@@ -184,11 +239,15 @@ def parse_item(item: dict, index: int = 0) -> dict:
     return {
         "title": title,
         "content_html": content_html,
+        "content_source": content_source,
+        "is_long_article": is_long_article,
         "post_type": post_type,
         "photo_urls": photo_urls,
         "tags": [str(t).strip() for t in tags if str(t).strip()],
         "url": str(post.get("blogPageUrl") or post.get("postUrl") or ""),
         "permalink": str(post.get("permalink") or post.get("id") or ""),
+        "post_id": str(post.get("id") or ""),
+        "blog_id": str(post.get("blogId") or blog_info.get("blogId") or ""),
         "author": str(blog_info.get("blogNickName") or post.get("blogNickName") or ""),
         "publish_ts": _publish_ts(post),
         "publish_time": _publish_time(post),
@@ -379,7 +438,52 @@ def fetch_records_api(ctx: TaskContext, cfg: CollectionConfig, api: AppApi,
         raise ParseError(
             "合集中没有取到任何章节。可能原因：合集是空的、collectionId 不对，"
             "或者该合集已被作者删除 / 设为私密。")
+    fill_missing_long_articles(ctx, api, records)
     return meta, records
+
+
+def fill_missing_long_articles(ctx: TaskContext, api: AppApi,
+                               records: list[dict]) -> list[dict]:
+    """列表接口只给了摘要的长文章，逐篇回查单篇详情接口补全正文（原地更新）。
+
+    正常的长文章在列表接口里就带着 ``compositeContent``，不会触发任何请求；
+    只有「是长文章、但 content_source 仍为 content」的章节才需要回查。
+    回查失败只告警并计数，不中断整本合集。
+    """
+    for index, record in enumerate(records, 1):
+        if not record.get("is_long_article") or record.get("content_source") != "content":
+            continue
+        blog_id = record.get("blog_id", "")
+        post_id = record.get("post_id", "")
+        if not (blog_id and post_id):
+            ctx.warn("第 {} 章「{}」是长文章，但接口只返回了摘要（缺少可回查的文章 ID）".format(
+                index, record["title"]))
+            ctx.count("长文正文缺失")
+            continue
+        ctx.log("第 {} 章「{}」是长文章，列表接口只给了摘要，回查详情补全…".format(
+            index, record["title"]))
+        try:
+            post = api.post_detail(blog_id, post_id)
+        except (NetworkError, ParseError) as exc:
+            ctx.warn("第 {} 章「{}」长文正文补全失败，只能保留摘要：{}".format(
+                index, record["title"], exc))
+            ctx.count("长文正文缺失")
+            continue
+        fixed = parse_item({"post": post}, index=index) if isinstance(post, dict) else None
+        if fixed and fixed.get("content_source") != "content":
+            record["content_html"] = fixed["content_html"]
+            record["content_source"] = fixed["content_source"]
+            if not record.get("title") or str(record["title"]).startswith("无标题"):
+                record["title"] = fixed["title"]
+            ctx.log("第 {} 章长文正文已补全（{} 字符，来源 {}）".format(
+                index, len(record["content_html"]), record["content_source"]))
+            ctx.count("长文正文补全")
+        else:
+            ctx.warn("第 {} 章「{}」是长文章，但列表与详情接口都没有返回完整正文，"
+                     "只保存到了摘要".format(index, record["title"]))
+            ctx.count("长文正文缺失")
+        time.sleep(0.2)
+    return records
 
 
 # ============================================================ 抓取：页面跳转

@@ -537,8 +537,9 @@ class CollectionConfig(AppApiConfig):
 
     参考 ``Bueer99/Lofter_Passage_Get`` 想解决的问题（网页端看不到合集），
     但**不沿用它的实现**：那边靠 Selenium 点「上一篇」逐篇跳，本项目走
-    App 端 ``postCollection.api``——一次请求就能拿到 50 篇的**完整正文 HTML**，
-    不需要浏览器、不需要 ChromeDriver、也不需要逐篇再请求。
+    App 端 ``postCollection.api``——一次请求就能拿到 50 篇的正文 HTML
+    （普通文章在 ``content``，长文章 ``type=6`` 的完整正文在 ``compositeContent``），
+    不需要浏览器、不需要 ChromeDriver；只有缺完整正文的长文章才回查详情接口。
     """
 
     TITLE = "下载 lofter 合集（连载整本）"

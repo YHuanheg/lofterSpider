@@ -857,6 +857,165 @@ def t_collection_parse_item():
     return "标题兜底 / 嵌套 blogInfo / 图片型补图 / photoLinks 三种形态"
 
 
+PROBE_LONG_ARTICLE_ITEMS = [
+    # 长文章：title 为空、content 只是摘要，完整正文在 compositeContent
+    {"post": {"id": 9001, "blogId": 8001, "type": 6, "title": "",
+              "content": "<p>长文摘要一</p>", "digest": "<p>长文摘要一</p>",
+              "compositeContent": "<p>{}</p>".format("长文完整正文。" * 40),
+              "longInfo": {"title": "长文甲", "content": "<p>备份正文</p>"},
+              "tagList": ["连载", "长文章"],
+              "blogPageUrl": "https://a.lofter.com/post/1_9001",
+              "publishTime": 1689000000000},
+     "blogInfo": {"blogNickName": "作者甲"}},
+    # 普通文章：content 就是全文，夹在长文章中间
+    {"post": {"id": 9002, "blogId": 8001, "type": 1, "title": "普通乙",
+              "content": "<p>普通正文乙</p>", "tagList": ["连载"],
+              "blogPageUrl": "https://a.lofter.com/post/1_9002",
+              "publishTime": 1689000060000},
+     "blogInfo": {"blogNickName": "作者甲"}},
+    # 列表中只带摘要的长文章（无 compositeContent / longInfo.content）→ 需回查详情
+    {"post": {"id": 9003, "blogId": 8001, "type": 6, "title": "",
+              "content": "<p>长文摘要丙</p>", "digest": "<p>长文摘要丙</p>",
+              "longInfo": {"title": "长文丙"}, "tagList": ["长文章"],
+              "blogPageUrl": "https://a.lofter.com/post/1_9003",
+              "publishTime": 1689000120000},
+     "blogInfo": {"blogNickName": "作者甲"}},
+]
+
+
+@check("合集长文章解析：全文取 compositeContent，标题取 longInfo.title")
+def t_collection_long_article_parse():
+    from lofter.tasks.collection import parse_item
+
+    first = parse_item(PROBE_LONG_ARTICLE_ITEMS[0], index=1)
+    expect(first["title"] == "长文甲",
+           "长文章标题应取 longInfo.title：{!r}".format(first["title"]))
+    expect(first["is_long_article"] and first["content_source"] == "compositeContent",
+           "未识别为长文章或正文来源不对")
+    expect("长文完整正文。" in first["content_html"], "长文章正文没取 compositeContent")
+    expect("长文摘要一" not in first["content_html"], "不该把摘要当正文")
+    expect(first["post_id"] == "9001" and first["blog_id"] == "8001",
+           "缺 post_id / blog_id，回查详情用不了")
+
+    normal = parse_item(PROBE_LONG_ARTICLE_ITEMS[1], index=2)
+    expect(not normal["is_long_article"] and normal["content_source"] == "content",
+           "普通文章不该被当成/改成长文章")
+    expect(normal["content_html"] == "<p>普通正文乙</p>", "普通文章正文被改动了")
+
+    only_digest = parse_item(PROBE_LONG_ARTICLE_ITEMS[2], index=3)
+    expect(only_digest["title"] == "长文丙" and only_digest["is_long_article"],
+           "摘要态长文章的标题/标记不对")
+    expect(only_digest["content_source"] == "content",
+           "没有完整正文时应标成 content 触发回查")
+
+    # longInfo 也有 JSON 字符串形态；content 是次选完整正文
+    json_long = parse_item({"post": {
+        "type": 6, "title": "",
+        "content": "<p>只有摘要</p>",
+        "longInfo": json.dumps({"title": "长文丁", "content": "<p>丁的完整正文</p>"},
+                               ensure_ascii=False)}}, index=4)
+    expect(json_long["title"] == "长文丁", "longInfo 是 JSON 字符串时标题没取到")
+    expect(json_long["content_source"] == "longInfo"
+           and "丁的完整正文" in json_long["content_html"], "longInfo.content 未生效")
+    return "compositeContent 全文 / longInfo 标题 / 混合普通文章不受影响 / JSON 形态"
+
+
+@check("合集混合长文章+普通文章：全文落盘，缺正文的长文回查详情补全")
+def t_collection_long_article_e2e():
+    from lofter import tasks as tasks_pkg
+    from lofter.config import Account, CollectionConfig
+    from lofter.reporter import NullReporter
+    from lofter.tasks import collection as collection_module
+
+    detail_calls = []
+
+    class _LongApi:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def collection_meta(self, collection_id):
+            return {"id": collection_id, "name": "混合合集", "post_count": 3,
+                    "blog_id": "8001", "author": "作者甲", "tags": [], "description": ""}
+
+        def page_count(self, post_count, page_size):
+            return 1
+
+        def iter_collection_pages(self, collection_id, **kwargs):
+            yield PROBE_LONG_ARTICLE_ITEMS
+
+        def post_detail(self, blog_id, post_id):
+            detail_calls.append((str(blog_id), str(post_id)))
+            if str(post_id) == "9003":
+                return {"id": 9003, "blogId": 8001, "type": 6, "title": "",
+                        "content": "<p>长文摘要丙</p>",
+                        "compositeContent": "<p>{}</p>".format("丙章详情补全正文。" * 30),
+                        "longInfo": {"title": "长文丙"}}
+            return {}
+
+    original = collection_module.AppApi
+    collection_module.AppApi = _LongApi
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = CollectionConfig(source="collection_id", collection_id="29573389",
+                                   base_dir=tmp, save_format="md", img_mode="使用原链接",
+                                   save_index=False, save_json=False, merge_into_one=True)
+            account = Account()
+            account.login_auth = "probe-token"
+            ctx = tasks_pkg.TaskContext(account, NullReporter(), tmp)
+            result = tasks_pkg.get_task("collection").run(ctx, cfg)
+            collection_dir = os.path.join(tmp, "collection", "混合合集")
+            expect(detail_calls == [("8001", "9003")],
+                   "只应回查缺完整正文的长文章：{}".format(detail_calls))
+
+            first = open(os.path.join(collection_dir, "001_长文甲.md"),
+                         encoding="utf-8").read()
+            expect("# 1. 长文甲" in first,
+                   "长文章标题/章节名不对：{}".format(first.splitlines()[:1]))
+            expect("长文完整正文。" in first and "长文摘要一" not in first,
+                   "列表带全文的长文章没完整落盘")
+            two = open(os.path.join(collection_dir, "002_普通乙.md"),
+                       encoding="utf-8").read()
+            expect("普通正文乙" in two, "夹在中间的普通文章没保存")
+            third = open(os.path.join(collection_dir, "003_长文丙.md"),
+                         encoding="utf-8").read()
+            expect("丙章详情补全正文。" in third and "长文摘要丙" not in third,
+                   "缺正文的长文章没有回查详情补全")
+            merged = open(os.path.join(collection_dir, "混合合集 完整版.md"),
+                          encoding="utf-8").read()
+            expect(all(text in merged for text in (
+                "长文完整正文。", "普通正文乙", "丙章详情补全正文。")),
+                "合并版没包含全部长文/普通章节")
+            expect(result.stats.get("长文正文补全") == 1,
+                   "补全统计不对：{}".format(result.stats))
+    finally:
+        collection_module.AppApi = original
+    return "长文全文 + 普通文章 + 稿件回查补全 + 合并版 + 统计"
+
+
+@check("合集长文章：详情回查失败时保留摘要并计数，不影响其它章节")
+def t_collection_long_article_backfill_failure():
+    from lofter import tasks as tasks_pkg
+    from lofter.config import Account
+    from lofter.errors import NetworkError
+    from lofter.reporter import NullReporter
+    from lofter.tasks import collection as collection_module
+
+    class _FailApi:
+        def post_detail(self, blog_id, post_id):
+            raise NetworkError("detail unavailable")
+
+    account = Account()
+    tmp = tempfile.mkdtemp()
+    ctx = tasks_pkg.TaskContext(account, NullReporter(), tmp)
+    records = [collection_module.parse_item(PROBE_LONG_ARTICLE_ITEMS[2], index=1)]
+    out = collection_module.fill_missing_long_articles(ctx, _FailApi(), records)
+    expect(out[0]["content_source"] == "content"
+           and "长文摘要丙" in out[0]["content_html"], "回查失败时应保留摘要")
+    expect(ctx.stats.get("长文正文缺失") == 1,
+           "回查失败应计数：{}".format(ctx.stats))
+    return "失败保留摘要 + 计入长文正文缺失，不抛出"
+
+
 @check("合集正文转换：不折行、txt 降级、md 保留图片")
 def t_collection_html2text():
     from lofter.tasks.collection import html_to_content

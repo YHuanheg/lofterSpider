@@ -6,9 +6,12 @@
 
 * 网页端靠 DWR 协议翻页，只能拿「归档页」时间线，**拿不到合集**；
 * App 端有 ``postCollection.api``，能按 ``collectionId`` 直接列出合集里的全部章节，
-  而且返回的 ``items[].post.content`` **就是完整正文 HTML**——一次请求 50 篇。
+  而且普通文章的 ``items[].post.content`` 就是完整正文 HTML；长文章
+  （``post.type == 6``）的完整正文在 ``post.compositeContent``（``post.content``
+  只是摘要）——具体见 ``tasks/collection.py`` 的 ``parse_item``。
 
-所以合集下载走 App 接口，**一次请求拿 50 篇正文**，既不需要 Selenium，也不需要逐篇再请求。
+所以合集下载走 App 接口，**一次请求拿 50 篇正文**，既不需要 Selenium，通常也不需要逐篇再请求。
+
 
 踩坑记录（交叉验证 + 实测得来，改代码前先看一眼）
 ------------------------------------------------
